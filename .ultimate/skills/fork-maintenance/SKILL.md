@@ -36,9 +36,11 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    - upstream restructured the area: re-port our intent onto the new code;
    - unrelated: keep both;
    - unsure: ask the user with a card, naming the memory and the two options.
-3. Expected conflict spots: `extensions/voice/` (`web.solid.tsx`, `button.solid.tsx`, `server.ts`, `refs.ts`, README and tests: the voice shortcut
-   `mod+alt+v` with the `voice.shortcut` user setting, and Send; upstream declined PR #195, so this carry is permanent;
-   upstream also edits voice's imports and README, so merge those into our version). A personal or project facet still
+3. Expected conflict spots: the Windows port's one-line call sites (`lib/`, `server/`, `bin/`; upstream renames
+   modules, such as `errors.ts` to `errors.shared.ts`, so re-point the port's imports), `extensions/workspaces/workspaces.ts` (our
+   release fixes sit in `release()`) and `extensions/browser/` (our fail-fast SDK step and its e2e test, which should
+   use upstream's `createTestExtensionHost`). The voice controls carry was dropped in the 2026-11-29 sync: upstream's
+   dictation covers them. A personal or project facet still
    written in React (`web.tsx`) shows an error card after a merge: move it with `extensions/README.md` "Moving a React
    facet to Solid". In
    `.ultimate/settings.json`, keep `lander.checks` as ours: the machine sets those numbers (`diverge-lander-checks`).
