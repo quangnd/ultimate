@@ -7,7 +7,7 @@ import { AskedCalls, Messages, MessageSent } from './api.ts'
 import type { Message, Question } from './api.ts'
 import type { Judged, Via } from './refs.ts'
 import { checkQuestions, gist, openQuestion } from './questions.ts'
-import { isOwed } from '../../lib/message-state.ts'
+import { isOwed } from '../../lib/message-state.shared.ts'
 import { UserInputEvent } from '../../shared/events.ts'
 import type { Device } from '../../shared/events.ts'
 import { resolveImages } from './images.ts'
@@ -15,10 +15,11 @@ import type { ImagesRef } from './images.ts'
 import { append } from './log.ts'
 import { parentOf, resolveRecipient, senderName, serve, starterOf } from './addresses.ts'
 import { delivery } from './delivery.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
 const AtomicallyCommittedCallReceipts = defineDoc<{ ids: Record<string, number> }>({
   kind: 'board.sent-calls',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'task',
   initial: () => ({ ids: {} }),
@@ -26,7 +27,7 @@ const AtomicallyCommittedCallReceipts = defineDoc<{ ids: Record<string, number> 
 
 const ConversationRequestReceipts = defineDoc<{ ids: Record<string, number> }>({
   kind: 'board.requests',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -60,7 +61,6 @@ export async function send(
     steer?: boolean
     re?: number
     images?: ImagesRef
-    imagesFrom?: ConversationId
     dismiss?: boolean
     questions?: Question[]
   },
@@ -79,6 +79,7 @@ export async function send(
     judged?: Judged
     stillReports?: (tx: Tx) => Promise<boolean>
     serveBranch?: true
+    besideAsk?: true
   } = {},
 ) {
   const { taskId, callId, requestId, answerId, device, via } = options
@@ -92,8 +93,6 @@ export async function send(
   }
   const standing = await host.harness().snapshot(Standing, ROOT_CONVERSATION_ID, ctx)
   const primaryId = standing?.ultimate
-  const primary =
-    primaryId === undefined ? undefined : await host.harness().conversation(primaryId, ctx)
 
   const primaryMessagesSteerByDefault = from !== 'user' && from === primaryId
   const steer = input.steer ?? primaryMessagesSteerByDefault
@@ -117,6 +116,13 @@ export async function send(
     ? `user (settled for them by @ultimate, from what they said in its chat)`
     : await senderName(host, from, ctx)
   const toLabel = await senderName(host, to, ctx)
+  const branchStarter = from === 'user' ? await starterOf(host, to, ctx) : starter
+  const watcherId =
+    branchStarter !== undefined && Object.values(standing ?? {}).includes(branchStarter)
+      ? branchStarter
+      : primaryId
+  const watcher =
+    watcherId === undefined ? undefined : await host.harness().conversation(watcherId, ctx)
   return host.harness().commit(async (tx) => {
     const receipt =
       taskId === undefined ? undefined : await tx.doc(AtomicallyCommittedCallReceipts, taskId)
@@ -138,7 +144,7 @@ export async function send(
     if (input.images !== undefined) {
       if (from === 'user')
         throw new Error('your images go along with what you submit, not with a message')
-      images = await resolveImages(tx, input.imagesFrom ?? from, input.images)
+      images = await resolveImages(tx, from, input.images)
     }
 
     if (from === 'user' && input.re !== undefined)
@@ -156,6 +162,10 @@ export async function send(
         readMessageOwedToRecipient.state = 'answered'
         re = readMessageOwedToRecipient.id
       } else if (readMessageOwedToRecipient) {
+        if (options.besideAsk)
+          throw new Error(
+            `An ask in this round answers ${toLabel}: it gets the ask's text, so leave this message out.`,
+          )
         readMessageOwedToRecipient.state = 'answered'
         const response = await append(tx, {
           from,
@@ -213,10 +223,10 @@ export async function send(
     })
     if (to === 'user' && message.reply && typeof from === 'number' && callId !== undefined)
       (await tx.doc(AskedCalls, from)).calls.push(callId)
-    if (primaryId !== undefined) {
-      const asked = to === 'user' && message.reply && from !== primaryId && typeof from === 'number'
+    if (watcherId !== undefined) {
+      const asked = to === 'user' && message.reply && from !== watcherId && typeof from === 'number'
       const answered =
-        from === 'user' && answerId !== undefined && typeof to === 'number' && to !== primaryId
+        from === 'user' && answerId !== undefined && typeof to === 'number' && to !== watcherId
       const notification = asked
         ? {
             kind: 'board.asked' as const,
@@ -244,15 +254,15 @@ export async function send(
                     }),
               },
               content: via
-                ? `You settled #${to}'s questions (message ${answerId}) for the user${input.dismiss ? ', closed without an answer' : ''}.`
+                ? `${watcherId === primaryId ? 'You' : '@ultimate'} settled #${to}'s questions (message ${answerId}) for the user${input.dismiss ? ', closed without an answer' : ''}.`
                 : input.dismiss
                   ? `The user dismissed #${to}'s questions (message ${answerId}).`
                   : `The user answered #${to}'s questions (message ${answerId}):\n${input.text}`,
             }
           : undefined
-      if (notification && primary) {
+      if (notification && watcher) {
         const { kind, data, content } = notification
-        await primary.submit(tx, {
+        await watcher.admit(tx, {
           type: 'write',
           requestId: `${kind}:${data.message}`,
           entry: { kind, data, model: [{ role: 'user', content, timestamp: Date.now() }] },

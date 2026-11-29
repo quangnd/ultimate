@@ -24,7 +24,8 @@ import { below, inside, samePath, slash } from '../lib/platform.ts'
 import { actionExec } from './actions.ts'
 import type { ExtensionAction } from './actions.ts'
 import type { JsonValue } from '@earendil-works/chord/json'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
+import { corePath } from '../lib/layers.ts'
 import type { ViteDevServer } from 'vite-plus'
 import type { ConversationSummary, ExtensionInfo, SystemInfo } from '../shared/protocol.ts'
 import type { PreparedHost } from './harness.ts'
@@ -32,7 +33,7 @@ import { Metadata } from './metadata.ts'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import { AgentDoc, LiveDoc } from '@earendil-works/pi-durable'
 import type { Access } from './request-security.ts'
-import { EventFeed, eventLog, uiChange } from './events.ts'
+import { EventFeed, eventLog, eventStatusReader, uiChange } from './events.ts'
 import { contractOutline } from '../lib/api-files.ts'
 import type { EventHost } from './events.ts'
 import { extensionApis } from './extension-apis.ts'
@@ -42,7 +43,8 @@ import { inExtensionTests } from '../shared/extension-api.ts'
 import { secretMetadata } from '../lib/secrets.ts'
 import { ChangedEvent } from '../shared/events.ts'
 import type { Device, UiSource } from '../shared/events.ts'
-import { inProcess, isMissing, meansNone } from '../lib/errors.ts'
+import { inProcess, isMissing, meansNone } from '../lib/errors.shared.ts'
+import { closeOnWatchError } from '../lib/watch.ts'
 
 export type ExtensionHost = Pick<
   PreparedHost,
@@ -73,6 +75,7 @@ export type ExtensionHost = Pick<
   onClose(cleanup: () => Promise<void>): void
   onLoadError(callback: (name: string, error: string) => void): void
   onBeforeLoad(callback: () => Promise<void>): void
+  coreChanged(): boolean
   harness(): Harness
   system(): SystemInfo
   conversations(): ConversationSummary[]
@@ -105,7 +108,12 @@ export async function loadExtensions(
   rebuildWeb: () => Promise<void> = async () => {},
 ) {
   const trace = host.callTrace
-  const log = eventLog(runtime.harness, trace.run, trace.keep)
+  const log = eventLog(
+    runtime.harness,
+    () => eventStatusReader(host.eventStorage()),
+    trace.run,
+    trace.keep,
+  )
   const roots = discoveryRoots(host.ultimateRoot, host.projectRoot, host.userHome)
   const directories = roots.map((root) => join(root.path, 'extensions'))
   const stagedServicesByFacet = new Map<ExtensionHost, Map<string, unknown>>()
@@ -155,14 +163,25 @@ export async function loadExtensions(
     facetCleanups.delete(facetHost)
     facetNotices.delete(facetHost)
   }
-  const scope = (name: string): ExtensionHost => {
+  const scope = (name: string) => {
     const stops = new Set<() => void>()
+    const stagedResources = new Map<string, unknown>()
+    const stagedOpeners = new Map<Opener, boolean>()
+    const stagedCleanups = new Set<() => Promise<void>>()
     let sharedResource = false
-    const onFacetOpen = (callback: Opener) => {
-      facetOpeners.get(facetHost)!.add(callback)
-      openers.add(callback)
-      if (open && [...facetHosts.values()].includes(facetHost))
-        inProcess('the onOpen callback belongs to this loaded extension facet', runOpener(callback))
+    let published = false
+    const addOpener = (callback: Opener, shared: boolean) => {
+      if (!shared) facetOpeners.get(facetHost)!.add(callback)
+      openers.set(callback, name)
+    }
+    const registerOpener = (callback: Opener, shared = false) => {
+      if (!published) {
+        stagedOpeners.set(callback, shared)
+        return
+      }
+      addOpener(callback, shared)
+      if (open && facetHosts.get(name) === facetHost)
+        inProcess('the onOpen callback belongs to this extension host', runOpener(callback))
     }
     const facetHost = {
       ...extensionHost,
@@ -193,16 +212,20 @@ export async function loadExtensions(
           ),
         )
       },
-      resource: <T>(key: string, create: () => T) =>
-        extensionHost.resource(key, () => {
-          const previous = sharedResource
-          sharedResource = true
-          try {
-            return create()
-          } finally {
-            sharedResource = previous
-          }
-        }),
+      resource: <T>(key: string, create: () => T) => {
+        if (stagedResources.has(key)) return stagedResources.get(key) as T
+        if (resources.has(key)) return resources.get(key) as T
+        const previous = sharedResource
+        sharedResource = true
+        try {
+          const value = create()
+          const cache = published ? resources : stagedResources
+          cache.set(key, value)
+          return value
+        } finally {
+          sharedResource = previous
+        }
+      },
       access: {
         allow: (rule) => {
           const remove = runtime.access.allow(rule)
@@ -214,13 +237,13 @@ export async function loadExtensions(
           return stop
         },
       },
-      onOpen: (callback) => {
-        if (sharedResource) extensionHost.onOpen(callback)
-        else onFacetOpen(callback)
-      },
+      onOpen: (callback) => registerOpener(callback, sharedResource),
       onClose: (cleanup) => {
-        if (sharedResource) extensionHost.onClose(cleanup)
-        else facetCleanups.get(facetHost)!.add(cleanup)
+        if (sharedResource && published) cleanups.add(cleanup)
+        else {
+          if (sharedResource) stagedCleanups.add(cleanup)
+          facetCleanups.get(facetHost)!.add(cleanup)
+        }
       },
       onLoadError: (callback) => {
         loadErrorListeners.add(callback)
@@ -232,7 +255,7 @@ export async function loadExtensions(
       },
       react: (reactorName, tokens, handler, options) => {
         const reactor = log.reactor(`${name}/${reactorName}`, tokens, handler, options)
-        onFacetOpen(async (opened) => {
+        registerOpener(async (opened) => {
           opened.defer(reactor.stop)
           await reactor.start()
         })
@@ -243,7 +266,21 @@ export async function loadExtensions(
     facetOpeners.set(facetHost, new Set())
     facetCleanups.set(facetHost, new Set())
     facetNotices.set(facetHost, new Map())
-    return facetHost
+    return {
+      facetHost,
+      publish: () => {
+        published = true
+        for (const [key, value] of stagedResources) resources.set(key, value)
+        for (const [callback, shared] of stagedOpeners) addOpener(callback, shared)
+        for (const cleanup of stagedCleanups) {
+          facetCleanups.get(facetHost)!.delete(cleanup)
+          cleanups.add(cleanup)
+        }
+        stagedResources.clear()
+        stagedOpeners.clear()
+        stagedCleanups.clear()
+      },
+    }
   }
   const actions = new Map<string, Record<string, ExtensionAction>>()
   const userActions = new Map<string, string[]>()
@@ -258,20 +295,28 @@ export async function loadExtensions(
       LiveDoc as never as ConversationDocToken<JsonObject>,
       ...[...documents.values()].flat(),
     ].find((doc) => doc.definition.kind === kind)
-  const openers = new Set<Opener>()
+  const openers = new Map<Opener, string>()
   type OpenRun = { run: Promise<void>; opened: AsyncDisposableStack; ending?: Promise<void> }
   const openRuns = new Map<Opener, OpenRun>()
   const runOpener = (callback: Opener) => {
     const startedThisOpen = openRuns.get(callback)
     if (startedThisOpen && !startedThisOpen.ending) return startedThisOpen.run
+    const name = openers.get(callback)!
     const opened = new AsyncDisposableStack()
     const run = (async () => {
       await startedThisOpen?.ending
       try {
         await callback(opened)
       } catch (error) {
-        console.error('Extension onOpen:', error)
-        await opened.disposeAsync()
+        const message = String(error)
+        const record = records.get(name)
+        if (record?.server) record.server.error = message
+        notice(`Extension ${name} onOpen failed: ${message}`)
+        try {
+          await opened.disposeAsync()
+        } finally {
+          await changed()
+        }
       }
     })().catch((error: unknown) => notice(`Extension open cleanup failed: ${String(error)}`))
     openRuns.set(callback, { run, opened })
@@ -326,6 +371,8 @@ export async function loadExtensions(
     device?: Device,
     source: UiSource = { source: 'person' },
   ) {
+    if (caller === 'agent' && userActions.get(name)?.includes(action))
+      throw new Error(`${name}/${action} is a user-only action`)
     const table = actions.get(name)
     const fn = table && Object.hasOwn(table, action) ? table[action] : undefined
     if (!fn) throw new Error(`Unknown extension action: ${name}/${action}`)
@@ -342,6 +389,7 @@ export async function loadExtensions(
         host: facetHosts.get(name)!,
         conversationId,
         ...(device ? { device } : {}),
+        by,
         uiChanged: async (tx, change) => {
           const data = uiChange(by, { ...change, conversation: conversationId })
           if (data) await log.emit(tx, ChangedEvent, data)
@@ -361,12 +409,9 @@ export async function loadExtensions(
       }),
     )
   }
-  const extensionHost: ExtensionHost = {
-    invoke: async (name, action, args, signal, conversationId) => {
-      if (userActions.get(name)?.includes(action))
-        throw new Error(`${name}/${action} is a user-only action`)
-      return invoke(name, action, args, signal, conversationId, 'agent')
-    },
+  const extensionHost: Omit<ExtensionHost, 'onOpen' | 'onClose' | 'resource'> = {
+    invoke: (name, action, args, signal, conversationId) =>
+      invoke(name, action, args, signal, conversationId, 'agent'),
     emit: log.emit,
     react: () => {
       throw new Error('Reactors require a facet scope')
@@ -385,17 +430,9 @@ export async function loadExtensions(
     trace: trace.reader,
     access: runtime.access,
     notice,
-    resource: <T>(key: string, create: () => T) => {
-      if (!resources.has(key)) resources.set(key, create())
-      return resources.get(key) as T
-    },
-    onOpen: (callback) => {
-      openers.add(callback)
-      if (open) inProcess('the onOpen callback belongs to this extension host', runOpener(callback))
-    },
-    onClose: (cleanup) => cleanups.add(cleanup),
     onLoadError: (callback) => loadErrorListeners.add(callback),
     onBeforeLoad: (callback) => beforeLoad.add(callback),
+    coreChanged: () => host.builds.coreChanged(),
     ultimateRoot: host.ultimateRoot,
     projectRoot: host.projectRoot,
     userHome: host.userHome,
@@ -446,22 +483,16 @@ export async function loadExtensions(
             : {}),
         }))
     },
-    setProjectDecision: async (local) => {
-      new ProjectTrustStore(join(host.userHome, '.ultimate')).set(
-        decisionRoot(host.projectRoot),
-        local,
-      )
-      await extensionHost.reloadExtensions()
-    },
-    reloadExtensions: async () => {
-      const work = chain
-        .then(() => (closed ? undefined : prepareLoadBestEffort()))
-        .then(() => (closed ? undefined : reloadSettings()))
-      const recoveredQueueForLaterReloads = work.catch(() => changed())
-      chain = recoveredQueueForLaterReloads
-      await work
-      await rebuildWeb()
-    },
+    setProjectDecision: (local) =>
+      reloadSettingsNow(() => {
+        if (heldForNewCore())
+          throw new Error('The core changed on disk: decide on project trust after the restart')
+        new ProjectTrustStore(join(host.userHome, '.ultimate')).set(
+          decisionRoot(host.projectRoot),
+          local,
+        )
+      }),
+    reloadExtensions: () => reloadSettingsNow(() => {}),
     doc: findDoc,
     metadata: Metadata,
   }
@@ -474,10 +505,40 @@ export async function loadExtensions(
       ),
     )
   let chain = Promise.resolve()
+  async function reloadSettingsNow(beforeReload: () => void) {
+    const work = chain
+      .then(() => (closed ? undefined : prepareLoadBestEffort()))
+      .then(() => {
+        if (closed) return undefined
+        beforeReload()
+        return heldForNewCore() ? undefined : reloadSettings()
+      })
+    const recoveredQueueForLaterReloads = work.catch(() => changed())
+    chain = recoveredQueueForLaterReloads
+    await work
+    if (heldForNewCore())
+      throw new Error('Saved; it takes effect after the restart to the new core')
+    await rebuildWeb()
+  }
+  let heldNoticeShown = false
+  let fullReloadOwed = false
+  function heldForNewCore() {
+    if (!host.builds.coreChanged()) return false
+    if (!heldNoticeShown)
+      notice('The core changed on disk: extension reloads wait for the restart to the new core')
+    heldNoticeShown = true
+    fullReloadOwed = true
+    return true
+  }
   function enqueue(work: () => Promise<void>) {
     chain = chain
       .then(() => (closed ? undefined : prepareLoadBestEffort()))
-      .then(() => (closed ? undefined : work()))
+      .then(() => {
+        if (closed || heldForNewCore()) return undefined
+        if (!fullReloadOwed) return work()
+        fullReloadOwed = false
+        return reload().then(rebuildWeb)
+      })
       .catch((error: unknown) => {
         notice(`Extension reload failed: ${String(error)}`)
         return changed()
@@ -491,6 +552,7 @@ export async function loadExtensions(
     actions.delete(name)
     userActions.delete(name)
     pollActions.delete(name)
+    trace.seal(name, false)
     settingsReloads.delete(name)
   }
   let closed = false
@@ -500,6 +562,7 @@ export async function loadExtensions(
   ]
   let previousSettings: string | undefined
   let diagnostics: string[] = []
+  const discoveryFailed = new Set<string>()
   async function discover() {
     const active = await discoverExtensions(host.ultimateRoot, host.projectRoot, host.userHome)
     const available = await discoverExtensions(
@@ -513,7 +576,7 @@ export async function loadExtensions(
       ...active,
       ...available
         .filter((entry) => !active.some((current) => current.name === entry.name))
-        .map((entry) => ({ ...entry, enabled: false })),
+        .map((entry) => ({ ...entry, enabled: false, missing: [] })),
     ].toSorted(compareExtensions)
     return Object.assign(winners, { settings: active.settings })
   }
@@ -523,6 +586,19 @@ export async function loadExtensions(
     winners?: Awaited<ReturnType<typeof discover>>,
   ) {
     winners ??= await discover()
+    for (const winner of winners) {
+      const previous = records.get(winner.name)
+      if (
+        selected &&
+        (!previous ||
+          previous.enabled !== winner.enabled ||
+          (previous.offForMissing ?? []).join() !== winner.missing.join() ||
+          (discoveryFailed.has(winner.name) && !winner.error))
+      ) {
+        selected.add(winner.name)
+        servers?.add(winner.name)
+      }
+    }
     const folders = winners.map((winner) => winner.name)
     const settings = winners.settings
     diagnostics = [
@@ -534,6 +610,12 @@ export async function loadExtensions(
       ...winners
         .filter((winner) => winner.core && settings.overrides.get(winner.name) === false)
         .map((winner) => `${winner.name} is core and stays enabled; extensions.disable ignores it`),
+      ...winners
+        .filter((winner) => winner.missing.length)
+        .map(
+          (winner) =>
+            `${winner.name} stays off: it requires ${winner.missing.join(' and ')}, which ${winner.missing.length === 1 ? 'is' : 'are'} off`,
+        ),
     ]
     const signature = JSON.stringify([settings.contents, folders, diagnostics])
     if (signature !== previousSettings) {
@@ -548,6 +630,8 @@ export async function loadExtensions(
       enabled,
       files,
       core,
+      requires,
+      missing,
       error: discoveryError,
     } of winners) {
       if (closed) return
@@ -567,6 +651,8 @@ export async function loadExtensions(
         source,
         enabled,
         ...(core ? { core } : {}),
+        ...(requires ? { requires } : {}),
+        ...(missing.length ? { offForMissing: missing } : {}),
         layer,
         actions: Object.keys(actions.get(name) ?? {}),
         events: (await contractOutline({ name, path, enabled })).events,
@@ -574,8 +660,13 @@ export async function loadExtensions(
         facets: { server: files.includes('server.ts'), web: webFacet(files) !== undefined },
         ...(previous?.server ? { server: previous.server } : {}),
       }
+      if (enabled && record.facets.server && (!servers || servers.has(name)) && heldForNewCore()) {
+        records.set(name, record)
+        continue
+      }
+      let replaced = false
       if (enabled && record.facets.server && (!servers || servers.has(name))) {
-        const facetHost = scope(name)
+        const { facetHost, publish } = scope(name)
         try {
           const module = await vite.ssrLoadModule(slash(join(target, 'server.ts')))
           const extension: Extension =
@@ -596,6 +687,8 @@ export async function loadExtensions(
             )
           )
             throw new Error('userActions must contain registered action names')
+          if (module.traceSealed !== undefined && module.traceSealed !== true)
+            throw new Error('traceSealed must be true when exported')
           const exportedPollActions: unknown = module.pollActions ?? []
           if (
             !Array.isArray(exportedPollActions) ||
@@ -620,21 +713,25 @@ export async function loadExtensions(
             )
             .map((entry) => `${entry.tool.name} is already provided by ${entry.extension.name}`)
           if (sameLayerToolConflicts.length) throw new Error(sameLayerToolConflicts.join('; '))
-          host.registry.install(trace.tools(extension))
+          if (heldForNewCore()) {
+            await dispose(facetHost)
+            records.set(name, record)
+            continue
+          }
           const previousHost = facetHosts.get(name)
+          host.registry.install(trace.tools(extension))
           facetHosts.set(name, facetHost)
           for (const [key, value] of stagedServicesByFacet.get(facetHost)!)
             providers.set(key, { owner: facetHost, value })
-          await dispose(previousHost)
-          if (open) await Promise.all([...facetOpeners.get(facetHost)!].map(runOpener))
           actions.set(name, exportedActions)
           userActions.set(name, exportedUserActions)
           pollActions.set(name, exportedPollActions)
+          trace.seal(name, module.traceSealed === true)
+          documents.set(name, docs)
           if (module.reloadOnSettings === true) settingsReloads.add(name)
           else settingsReloads.delete(name)
           record.actions = Object.keys(exportedActions)
           installed.set(name, module.order ?? 0)
-          documents.set(name, docs)
           record.server = {
             loadedAt: new Date().toISOString(),
             tools:
@@ -647,6 +744,9 @@ export async function loadExtensions(
             docs: docs.map((doc) => doc.definition.kind),
             secrets,
           }
+          await dispose(previousHost)
+          publish()
+          replaced = true
         } catch (error) {
           await dispose(facetHost)
           record.server = {
@@ -660,12 +760,20 @@ export async function loadExtensions(
         record.actions = []
         delete record.server
       }
-      if (enabled && discoveryError)
+      if (enabled && discoveryError) {
         record.server = { tools: [], sections: [], hooks: 0, docs: [], error: discoveryError }
+        discoveryFailed.add(name)
+      } else discoveryFailed.delete(name)
       if (enabled && !record.server?.error) host.builds.extension(name, path)
       if (!enabled) host.builds.remove(name)
       records.set(name, record)
       targets.set(name, target)
+      if (open && replaced)
+        await Promise.all(
+          [...openers].flatMap(([callback, owner]) =>
+            owner === name ? [runOpener(callback)] : [],
+          ),
+        )
     }
     for (const name of records.keys()) {
       if (!folders.includes(name)) {
@@ -714,6 +822,10 @@ export async function loadExtensions(
       slash(file).includes('/node_modules/')
     )
       return
+    if (fullReloadOwed && corePath(relative(host.ultimateRoot, file))) {
+      enqueue(async () => {})
+      return
+    }
     if (settingsFiles.some((settingsFile) => samePath(resolve(file), settingsFile))) {
       enqueue(reloadSettings)
       return
@@ -772,11 +884,12 @@ export async function loadExtensions(
   const structure = ['add', 'unlink', 'addDir', 'unlinkDir'] as const
   const watchRemovals = (directory: string) => {
     try {
-      return watchDirectory(directory, (_event, name) => {
+      const watcher = watchDirectory(directory, (_event, name) => {
         if (closed || !name || records.get(name)?.path !== join(directory, name)) return
         if (lstatSync(join(directory, name), { throwIfNoEntry: false })) return
         enqueue(() => reload(new Set([name])))
       })
+      return closeOnWatchError(watcher, directory)
     } catch (error) {
       if (!isMissing(error)) throw error
       return undefined
@@ -810,6 +923,11 @@ export async function loadExtensions(
       for (const event of structure) watcher.off(event, onStructure)
     }
   })
+  function stopWatching() {
+    if (closed) return
+    closed = true
+    unwatch()
+  }
   return {
     info: Object.assign(info, {
       diagnostics: async () => {
@@ -842,6 +960,7 @@ export async function loadExtensions(
     trace: trace.reader,
     restartRefusal: preparationError,
     prepareLoadBestEffort,
+    heldForNewCore,
     async opened() {
       trace.open()
       open = true
@@ -851,16 +970,17 @@ export async function loadExtensions(
             log.notice(name, message)
             recorded.recordedInEventLog = true
           }
-      await Promise.all([...openers].map(runOpener))
+      await Promise.all([...openers.keys()].map(runOpener))
     },
     async released() {
       open = false
+      await chain
       await Promise.all([...openRuns.keys()].map(endOpen))
       trace.close()
     },
+    stopWatching,
     async close() {
-      closed = true
-      unwatch()
+      stopWatching()
       await chain
       for (const facetHost of subscriptions.keys()) await dispose(facetHost)
       await Promise.all([...openRuns.keys()].map(endOpen))

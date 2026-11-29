@@ -11,9 +11,9 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import type { EventContext } from '../shared/events.ts'
-import { batch, every } from '../lib/timers.ts'
-import { meansNone } from '../lib/errors.ts'
-import type { Cancel } from '../lib/timers.ts'
+import { batch, every } from '../lib/timers.shared.ts'
+import { meansNone } from '../lib/errors.shared.ts'
+import type { Cancel } from '../lib/timers.shared.ts'
 
 export type TraceContext = EventContext & { traceId: string; parentCall: string }
 export type CallKind = 'service' | 'action' | 'reactor' | 'tool' | 'model'
@@ -56,6 +56,7 @@ export interface TraceQuery {
   trace?: string
   conversation?: ConversationId
   since?: IsoTimestamp
+  until?: IsoTimestamp
   limit?: number
 }
 
@@ -73,7 +74,6 @@ const comparableUnsealedRootCallKey = (
     ? `${call.name}\0${args ?? ''}`
     : undefined
 const SECRET = /secret|token|password|key|auth/i
-const EXTENSIONS_WITH_CREDENTIALS = new Set(['secrets', 'models'])
 
 function failure(error: unknown, credentials: boolean) {
   if (credentials) return error instanceof Error ? error.name : typeof error
@@ -117,6 +117,7 @@ export function callTrace(file: string | (() => string), retention = { rows: 200
   let buffer: unknown[][] = []
   const scheduleFlush = batch(200, flush, { unref: true })
   let stopPruning: Cancel | undefined
+  const sealedExtensions = new Set<string>()
   let reported = false
   const failed = (error: unknown) => {
     if (reported) return
@@ -197,7 +198,7 @@ export function callTrace(file: string | (() => string), retention = { rows: 200
       ...(taskId === undefined ? {} : { taskId }),
       ...(entryId === undefined ? {} : { entryId }),
     }
-    const credentials = EXTENSIONS_WITH_CREDENTIALS.has(call.callee)
+    const credentials = sealedExtensions.has(call.callee)
     const sealed = call.sealed || credentials
     const args = (!sealed && summary(call.args)) || undefined
     const repeat = comparableUnsealedRootCallKey({ ...call, sealed }, parent, args)
@@ -296,14 +297,18 @@ export function callTrace(file: string | (() => string), retention = { rows: 200
     run,
     begin,
     keep: (context: EventContext | undefined) => keepCallAndAncestors(context?.parentCall),
+    seal: (extension: string, sealed: boolean) =>
+      void (sealed ? sealedExtensions.add(extension) : sealedExtensions.delete(extension)),
     marked: () => skippableParentByCallId.size,
     open() {
       if (database) return
+      reported = false
       written.clear()
       polls.clear()
       try {
         database = new DatabaseSync(typeof file === 'string' ? file : file())
-        const crashSafeBatchedSchema = `PRAGMA journal_mode = WAL;
+        const crashSafeBatchedSchema = `PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 CREATE TABLE IF NOT EXISTS calls (id TEXT PRIMARY KEY, parent TEXT, trace TEXT NOT NULL, at REAL NOT NULL,
   ms REAL NOT NULL, caller TEXT NOT NULL, callee TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
@@ -386,8 +391,14 @@ CREATE INDEX IF NOT EXISTS calls_at ON calls (at);`
     },
     reader: {
       query(query: TraceQuery = {}): CallRow[] {
-        const since = query.since === undefined ? undefined : Date.parse(query.since)
-        if (Number.isNaN(since)) throw new Error(`Invalid since: ${query.since}`)
+        const parseTimestamp = (value: IsoTimestamp | undefined, name: string) => {
+          if (value === undefined) return undefined
+          const parsed = typeof value === 'string' ? Date.parse(value) : Number.NaN
+          if (Number.isNaN(parsed)) throw new Error(`Invalid ${name}: ${value}`)
+          return parsed
+        }
+        const since = parseTimestamp(query.since, 'since')
+        const until = parseTimestamp(query.until, 'until')
         const filters = [
           ['trace', query.trace],
           ['conversation', query.conversation],
@@ -396,12 +407,15 @@ CREATE INDEX IF NOT EXISTS calls_at ON calls (at);`
           ([column, value]) => (value === undefined ? [] : [{ sql: `${column} = ?`, value }]),
         )
         if (since !== undefined) where.push({ sql: 'at > ?', value: since })
+        if (until !== undefined) where.push({ sql: 'at < ?', value: until })
         const limit = Math.min(Math.max(1, Math.trunc(Number(query.limit) || 100)), 1000)
-        return select(
-          where.length ? 'WHERE ' + where.map((filter) => filter.sql).join(' AND ') : '',
-          `at DESC, rowid DESC LIMIT ${limit}`,
-          ...where.map((filter) => filter.value),
-        ).toReversed()
+        const clause = where.length
+          ? 'WHERE ' + where.map((filter) => filter.sql).join(' AND ')
+          : ''
+        const values = where.map((filter) => filter.value)
+        if (since !== undefined)
+          return select(clause, `at ASC, rowid ASC LIMIT ${limit}`, ...values)
+        return select(clause, `at DESC, rowid DESC LIMIT ${limit}`, ...values).toReversed()
       },
       page(query: {
         before?: ExclusiveCallWriteSequence

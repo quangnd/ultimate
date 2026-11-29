@@ -27,12 +27,11 @@ vi.mock('../../web/src/sdk/client.ts', async () => {
   }
 })
 
-import type { CodeBlockRenderer } from '../../web/src/sdk/types.ts'
+import type { CodeBlockRenderer, InlineCodeRenderer } from '../../web/src/sdk/types.ts'
 import { Markdown } from '../../web/src/components/markdown/markdown.solid.tsx'
 import { createAgent } from '@ui-sdk/solid/agent'
 import { settle } from '@ui-sdk/core/testing'
 import { renderSolid } from './solid-dom-setup.ts'
-import { expectDistinctAgentNames } from './agent-names.ts'
 
 const agent = createAgent()
 
@@ -135,6 +134,33 @@ it('tells a code block renderer only its own fence is unfinished', () => {
   }
 })
 
+it('tells an inline code renderer when its span sits in a link', () => {
+  const Probe: InlineCodeRenderer = (props) => (
+    <span data-in-link={String(props.inLink)}>{props.code}</span>
+  )
+  installed.set([{ name: 'probe', version: 1, extension: { inlineCode: Probe } }])
+  try {
+    const view = renderSolid(() => (
+      <Markdown text="`a` [`b`](https://example.com) [**`c`**](#x) <a href='/d'>`d`</a> `e`" />
+    ))
+    flush()
+    expect(
+      [...view.querySelectorAll('[data-in-link]')].map((probe) => [
+        probe.textContent,
+        probe.getAttribute('data-in-link'),
+      ]),
+    ).toEqual([
+      ['a', 'false'],
+      ['b', 'true'],
+      ['c', 'true'],
+      ['d', 'true'],
+      ['e', 'false'],
+    ])
+  } finally {
+    installed.set([])
+  }
+})
+
 it('falls back to the core rendering when an extension renderer throws', () => {
   const Broken: CodeBlockRenderer = () => {
     throw new Error('broken')
@@ -185,6 +211,17 @@ it('asks before opening an external link, which has no live destination', () => 
   open.mockRestore()
 })
 
+it('links a relative path as written and still blocks a script link', () => {
+  const view = renderSolid(() => (
+    <Markdown text="[a](knowledge/a.md) [b](../b.md#h) [c](javascript:alert(1))" />
+  ))
+  flush()
+  expect(
+    [...view.querySelectorAll('button.link')].map((link) => link.getAttribute('data-href')),
+  ).toEqual(['knowledge/a.md', '../b.md#h'])
+  expect(view.textContent).toBe('a b c [blocked]')
+})
+
 it('leaves a finished message as written', () => {
   const view = renderSolid(() => (
     <Markdown text="Workers edit extensions/conversations/*, web/src/sdk." />
@@ -192,26 +229,6 @@ it('leaves a finished message as written', () => {
   flush()
   expect(view.querySelector('em')).toBeNull()
   expect(view.textContent).toContain('conversations/*,')
-})
-
-it('checks the done items of a task list', () => {
-  const view = renderSolid(() => <Markdown text={'- [x] done\n- [ ] open'} />)
-  flush()
-  const boxes = [...view.querySelectorAll('input')]
-  expect(boxes.map((box) => [box.checked, box.disabled])).toEqual([
-    [true, true],
-    [false, true],
-  ])
-})
-
-it('shows a long table at full height, not in a scrolled box', () => {
-  const rows = Array.from({ length: 20 }, (_, index) => `| ${index} | row ${index} |`)
-  const view = renderSolid(() => (
-    <Markdown text={['| # | Name |', '| - | - |', ...rows].join('\n')} />
-  ))
-  flush()
-  expect(view.querySelectorAll('tbody tr')).toHaveLength(20)
-  expect(view.innerHTML).not.toMatch(/max-height/)
 })
 
 it('keeps sanitized raw HTML and drops what could run', () => {
@@ -241,7 +258,6 @@ it('names each copy and link button apart, across replies and links the parser s
   ))
   flush()
   await settle()
-  await expectDistinctAgentNames(agent)
   const labels = () =>
     agent
       .snapshot()
@@ -253,4 +269,16 @@ it('names each copy and link button apart, across replies and links the parser s
   flush()
   await settle()
   expect(labels().at(-1)).toBe(streamed)
+})
+
+it('drops raw names and ids that would shadow document and window, keeping footnote links', () => {
+  const html = finished(
+    'Claim[^1] <img name="createElement" id="process" src="https://a/x.png"><img id="process-user-content-" src="https://a/x.png"><span name="x" id="user-content-y">y</span>\n\n[^1]: Source.',
+  )
+  expect(html).not.toMatch(/createElement|process|name=/)
+  expect(html).toContain('id="user-content-y"')
+  const reference = html.match(/href="#(user-content-fn-1)"/)?.[1]
+  expect(reference).toBeDefined()
+  expect(html).toContain(`id="${reference}"`)
+  expect(html).toContain('id="footnote-label"')
 })

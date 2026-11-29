@@ -10,7 +10,8 @@ import { join } from 'node:path'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { FauxProviderHandle } from '@earendil-works/pi-ai/providers/faux'
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent'
-import { AgentDoc, createRegistry, Harness } from '@earendil-works/pi-durable'
+import { AgentDoc, createRegistry, defineDoc, Harness } from '@earendil-works/pi-durable'
+import type { JsonValue } from '@earendil-works/chord/json'
 import type { Context } from '@earendil-works/chord/context'
 import { UiState } from '../shared/ui-state.ts'
 import { listModels } from './models.ts'
@@ -19,9 +20,12 @@ import { readFamilies } from '../lib/families-settings.ts'
 import { callTrace } from './trace.ts'
 import { projectSkills } from './skills.ts'
 import { writeProject } from './project.ts'
+import { projectName, projectSettings } from '../lib/project-setup.ts'
 import { requestSwap } from './supervisor-protocol.ts'
-import { activeChapter, finishChapterSwitch } from '../lib/chapters.ts'
+import type { HoldWebForSwap } from './supervisor-protocol.ts'
+import { activeChapter, prepareChapterSwitch } from '../lib/chapters.ts'
 import { defaultAgent } from '../lib/agents.ts'
+import { secretsAuthContext } from '../lib/secrets.ts'
 import type {
   ConversationId,
   Cursor,
@@ -32,6 +36,7 @@ import type {
   Report,
   CompactionPolicy,
   Page,
+  Storage,
   SubmissionQuery,
   SubmissionRecord,
 } from '@earendil-works/pi-durable'
@@ -39,6 +44,7 @@ import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node'
 import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { createBuild } from './build.ts'
+import { backUpChaptersBeforeSwap } from './swap-backup.ts'
 import { spawn } from '../lib/spawn.ts'
 import { gitBashPath } from '../lib/shell.ts'
 import { delegatedCore, isolateWork, workMemoryMax, workSpawn } from '../lib/cgroup.ts'
@@ -46,6 +52,12 @@ import { applyHttpProxySettings, configureHttpDispatcher } from './http.ts'
 import type { Notice } from '../shared/protocol.ts'
 
 export { context }
+
+const UiStateBeforeLatestHistory = defineDoc<Record<string, JsonValue>>({
+  ...UiState.definition,
+  history: 'rewindable',
+  fork: 'asOf',
+})
 
 export function reportMessage({ error, ...info }: Report): string {
   const parts: string[] = []
@@ -117,7 +129,7 @@ export interface HostOptions {
   faux?: FauxProviderHandle
   report?: (notice: Notice) => void
 }
-export async function prepareHarness(options: HostOptions) {
+export async function prepareHarness(options: HostOptions, holdWebForSwap?: HoldWebForSwap) {
   const { ultimateRoot } = options
   const projectRoot = await realpath(options.projectRoot ?? ultimateRoot)
   const userHome = options.userHome ?? process.env.ULTIMATE_USER_HOME ?? homedir()
@@ -125,7 +137,7 @@ export async function prepareHarness(options: HostOptions) {
   const home = options.home ?? process.env.ULTIMATE_HOME ?? projectHome(projectRoot, userHome)
   await mkdir(home, { recursive: true })
   let chapter = await activeChapter(home)
-  const runtime = await ModelRuntime.create()
+  const runtime = await ModelRuntime.create({ authContext: secretsAuthContext(userHome) })
   const settings = SettingsManager.create(projectRoot)
   const shellPath = settings.getShellPath() ?? gitBashPath()
   applyHttpProxySettings(settings.getGlobalSettings().httpProxy)
@@ -185,11 +197,15 @@ export async function prepareHarness(options: HostOptions) {
       if (!active) throw new Error('Harness is not open')
       return active.storage.scanSubmissions(query, limit, cursor, caller)
     },
+    eventStorage(): Pick<Storage, 'findDocument' | 'document' | 'scanEntries'> {
+      if (!active) throw new Error('Harness is not open')
+      return active.storage
+    },
     models: async () => (await listModels(guardedRuntime)).models,
     model: (ref: ModelRef) => guardedRuntime.getModel(ref.provider, ref.modelId),
     skills: (cwd: string) => projectSkills({ ultimateRoot, projectRoot, userHome }, cwd).skills,
     restart: (approved: (generation: number) => Promise<void>) =>
-      requestSwap(approved, builds.current()),
+      requestSwap(approved, builds.current(), holdWebForSwap),
     images: await createNodePhotonImages(),
     ultimateRoot,
     projectRoot,
@@ -210,7 +226,7 @@ export async function prepareHarness(options: HostOptions) {
     extensionOrders,
     extensionSources,
     faux,
-    async open(resume = true) {
+    async open(resume = true, swappedIn = false) {
       const core = delegatedCore()
       if (core) await isolateWork(core, () => workMemoryMax(projectRoot, userHome))
       const coreStartForStaleOwnerCheck = identify(process.pid)
@@ -229,12 +245,17 @@ export async function prepareHarness(options: HostOptions) {
           throw new Error(
             `A reset or restore of ${home} was interrupted; rerun pnpm reset or pnpm restore`,
           )
-        await writeProject(home, projectRoot)
-        await finishChapterSwitch(home, async (file) => {
+        await writeProject(
+          home,
+          projectRoot,
+          projectName(projectRoot, await projectSettings(projectRoot, userHome)),
+        )
+        if (swappedIn) await backUpChaptersBeforeSwap(home)
+        const chapterSwitch = await prepareChapterSwitch(home, async (file) => {
           const created = await openNodeSqliteStorage(file)
           await created.close(context)
         })
-        chapter = await activeChapter(home)
+        chapter = chapterSwitch?.chapter ?? (await activeChapter(home))
         storage = await openNodeSqliteStorage(chapter.database)
         harness = await Harness.open(
           storage,
@@ -263,15 +284,32 @@ export async function prepareHarness(options: HostOptions) {
             env: processHelperExecutionEnv,
             onReport: (report) =>
               options.report?.({ level: 'error', message: reportMessage(report) }),
+            conversationCreated: async (tx, conversation) => {
+              if (conversation.parent)
+                await tx.retireDoc(UiStateBeforeLatestHistory, conversation.id)
+            },
           },
           context,
         )
         const currentDefaultRootAgent = await defaultAgentAfterRegistration()
         const root = await harness.root(context, { agent: { cwd: projectRoot } })
+        const storedUi = await storage.findDocument(
+          {
+            kind: UiState.definition.kind,
+            scope: { kind: 'conversation', conversationId: root.id },
+          },
+          'current',
+          context,
+        )
         await root.commit(async (tx) => {
-          await tx.doc(UiState, root.id)
+          if (storedUi?.history === 'rewindable') {
+            const value = { ...(await tx.doc(UiStateBeforeLatestHistory, root.id)) }
+            await tx.retireDoc(UiStateBeforeLatestHistory, root.id)
+            Object.assign(await tx.doc(UiState, root.id), value)
+          } else await tx.doc(UiState, root.id)
           Object.assign(await tx.doc(AgentDoc, root.id), currentDefaultRootAgent)
         }, context)
+        await chapterSwitch?.finish()
         active = { harness, root, storage }
         const openedHarness = harness
         if (resume) openedHarness.resume()

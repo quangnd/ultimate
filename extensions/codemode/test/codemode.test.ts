@@ -19,14 +19,14 @@ import {
   removeTemp,
   linkDependencies,
   post,
+  createTestExtensionHost,
 } from '../../../test/helpers.ts'
 import { context } from '../../../server/harness.ts'
-import { FIRST_CHAPTER, requestChapter } from '../../../lib/chapters.ts'
+import { FIRST_CHAPTER, prepareChapterRequest } from '../../../lib/chapters.ts'
 import { SummaryDoc, withDefaultTimeout } from '../server.ts'
 import { CodemodeStoreDoc } from '@earendil-works/pi-durable/codemode'
 import { Summarized } from '../refs.ts'
 import planExtension from '../../plan/server.ts'
-import type { ExtensionHost } from '../../../server/extensions.ts'
 import { Metadata } from '../../../server/metadata.ts'
 import type { CallTree } from '../../../server/trace.ts'
 
@@ -107,7 +107,7 @@ it('reads an inactive chapter through the sandbox and rejects project with chapt
   await server.vite.watcher.close()
   await server.close()
   servers.splice(servers.indexOf(server), 1)
-  await requestChapter(options.home, 'next')
+  await prepareChapterRequest(options.home, 'next')()
   const next = await createServer(options)
   servers.push(next)
   const result = await run(
@@ -141,6 +141,16 @@ it('reads an inactive chapter through the sandbox and rejects project with chapt
   expect(conflict.output).toContain('chapter and project cannot be used together')
 })
 
+it('names the fix when a script describes an unknown tool', async () => {
+  const { server } = await fixture()
+  const unknown = await run(server, `return await describeTool('no-such-tool');`)
+  expect(unknown.data.isError).toBe(true)
+  expect(unknown.output).toContain('describeTool("no-such-tool"): no such tool')
+  expect(unknown.output).toContain(
+    'searchTools(query) finds tools by topic; ALL_TOOLS lists every tool',
+  )
+})
+
 it('keeps codemode guidance without repeating top-level tool schemas', async () => {
   const { server } = await fixture()
   const agent = await server.root.agent(context)
@@ -150,7 +160,6 @@ it('keeps codemode guidance without repeating top-level tool schemas', async () 
     { conversationId: server.root.id, agent } as Parameters<typeof section.render>[0],
     context,
   )
-  expect(text).toContain('Use edit/write outside codemode')
   expect(text).toContain('filter to concise findings')
   expect(text).toContain('act on them through tools.action({extension, action, args})')
   expect(text).toContain('at most 1000 models.classify/generateImages calls')
@@ -159,14 +168,11 @@ it('keeps codemode guidance without repeating top-level tool schemas', async () 
   expect(text).toContain('entries(conversationId: number')
   expect(text).toContain('### `action`')
   expect(text).toContain('### `tell`')
-  const withRestart = await section.render(
-    {
-      conversationId: server.root.id,
-      agent: { ...agent, tools: [...agent.tools, { ...agent.tools[0], name: 'restart' }] },
-    } as unknown as Parameters<typeof section.render>[0],
-    context,
+  expect(agent.tools.map((tool) => tool.name)).toContain('read')
+  expect(text).not.toContain('### `read`')
+  expect(text).toMatch(
+    /Every other top-level tool except `write`, `edit` is also `await tools.<name>\(same args\)`/,
   )
-  expect(withRestart).toContain('Call restart only at top level')
   expect(agent.tools.map((tool) => tool.name)).not.toContain('action')
   expect(agent.tools.map((tool) => tool.name)).not.toContain('tell')
   const tool = agent.tools.find((item) => item.name === 'codemode')!
@@ -219,7 +225,8 @@ it('keeps model-only tools callable directly but out of script bindings and guid
     { conversationId: server.root.id, agent } as Parameters<typeof section.render>[0],
     context,
   )
-  expect(guidance).not.toContain('model_only_probe')
+  expect(guidance).not.toContain('### `model_only_probe`')
+  expect(guidance).toMatch(/Every other top-level tool except [^.]*`model_only_probe`/)
 })
 
 async function run(
@@ -370,6 +377,12 @@ it('calls extension actions with caller context and rejects missing or disabled 
     action: { kind: 'action', caller: 'agent', ok: true, args: '{"value":42}' },
     tool: ['tool', 'codemode', [['action', ['action-test/echo']]]],
   })
+  const windowed = await run(
+    server,
+    `const all = await ultimate.trace({ conversation: ${server.root.id} });
+    return await ultimate.trace({ conversation: ${server.root.id}, until: all[0].at });`,
+  )
+  expect(windowed.value).toEqual([])
   const defaults = await run(
     server,
     `return await tools.action({extension: 'action-test', action: 'echo'});`,
@@ -507,9 +520,9 @@ it('applies each automation call in one script to its own arguments', async () =
 
 it('reserves trust and secret writes for the UI while allowing normal actions', async () => {
   const { server, options } = await fixture()
-  // Onboarding and secrets use the shared helpers in lib/.
+  // Manager and secrets use the shared helpers in lib/.
   await cp(resolve('lib'), join(options.ultimateRoot, 'lib'), { recursive: true })
-  const probes = { onboarding: 'decide', secrets: 'set' } as const
+  const probes = { manager: 'decide', secrets: 'set' } as const
   for (const [name, probe] of Object.entries(probes)) {
     await cp(resolve(`extensions/${name}`), join(options.ultimateRoot, `extensions/${name}`), {
       recursive: true,
@@ -517,7 +530,7 @@ it('reserves trust and secret writes for the UI while allowing normal actions', 
     await until(() => !!server.extensions.action(name, probe))
   }
   for (const [extension, action, args] of [
-    ['onboarding', 'decide', { local: true }],
+    ['manager', 'decide', { local: true }],
     ['secrets', 'set', { name: 'TEST_KEY', value: 'test-value' }],
   ] as const) {
     const denied = await run(
@@ -595,12 +608,14 @@ it('composes read and bash with private nested results and final JSON details', 
     }),
   )
   server.host.registry.install(
-    planExtension({
-      react: () => {},
-      implement: () => {},
-      metadata: Metadata,
-      onOpen: () => {},
-    } as unknown as ExtensionHost),
+    planExtension(
+      createTestExtensionHost({
+        react: () => {},
+        implement: () => {},
+        metadata: Metadata,
+        onOpen: () => {},
+      }),
+    ),
   )
   // #159728 extended task descriptions from a script; a text result made `shown.description` undefined and wiped them.
   const extended = await run(

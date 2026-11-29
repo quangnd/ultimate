@@ -5,16 +5,20 @@ import type { ModelThinkingLevel } from '@earendil-works/pi-ai'
 import type { Agent, AgentChange } from '@earendil-works/pi-durable'
 import { parseFrontmatter, resolveCliModel } from '@earendil-works/pi-coding-agent'
 import type { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent'
+import { discoveryRoots } from './project-paths.ts'
 import type { Source } from './project-paths.ts'
 import { writeTextAtomically } from './json-file.ts'
-import { isIconName, isMarkTint, markTints } from './marks.ts'
-import type { MarkTint } from './marks.ts'
-import { DEFAULT_FAMILY, definitionRuns, isFamilyName, refName, refOf } from './families.ts'
-import type { Families } from './families.ts'
-import { readFamilies } from './families-settings.ts'
+import { isIconName, isMarkTint, markTints } from './marks.shared.ts'
+import type { MarkTint } from './marks.shared.ts'
+import { DEFAULT_FAMILY, definitionRuns, isFamilyName, refName, refOf } from './families.shared.ts'
+import type { Families } from './families.shared.ts'
+import { familiesPath, readFamilies } from './families-settings.ts'
 import { projectDecision, readDecision, useProjectSetup } from './project-setup.ts'
 import { discoverExtensions } from './discovery.ts'
-import { isMissing } from './errors.ts'
+import { isMissing } from './errors.shared.ts'
+import { fileMemo } from './memo.ts'
+import type { FileMemoState } from './memo.ts'
+import type { ExtensionHost } from '../server/extensions.ts'
 
 type DeferredToolNamesWhenInheritingAll = string[]
 export interface AgentDefinition {
@@ -433,6 +437,69 @@ export async function agentRoots(ultimateRoot: string, projectRoot: string, user
   return Object.assign(roots, { errors })
 }
 
+export async function discoveryPaths(ultimateRoot: string, projectRoot: string, userHome: string) {
+  const roots = await agentRoots(ultimateRoot, projectRoot, userHome)
+  const files = await Promise.all(
+    roots.map(async ({ path }) =>
+      (await readdir(path).catch((): string[] => [])).map((name) => join(path, name)),
+    ),
+  )
+  const extensionFolders = (
+    await Promise.all(
+      discoveryRoots(ultimateRoot, projectRoot, userHome).map(async ({ path }) => {
+        const folder = join(path, 'extensions')
+        const names = await readdir(folder).catch((): string[] => [])
+        return [folder, ...names.map((name) => join(folder, name))]
+      }),
+    )
+  ).flat()
+  return [
+    ...roots.map((root) => root.path),
+    ...files.flat(),
+    ...extensionFolders,
+    ...extensionFolders.flatMap((folder) => [join(folder, 'api.ts'), join(folder, 'agents')]),
+    join(projectRoot, '.ultimate/agents'),
+    join(userHome, '.ultimate/settings.json'),
+    join(projectRoot, '.ultimate/settings.json'),
+    join(userHome, '.ultimate/trust.json'),
+    familiesPath(userHome),
+  ]
+}
+
+type DiscoveryState = FileMemoState<AgentDiscovery> & {
+  snapshot?: readonly unknown[]
+  snapshots: number
+}
+
+export function agentDefinitions(
+  host: Pick<
+    ExtensionHost,
+    'resource' | 'ultimateRoot' | 'projectRoot' | 'userHome' | 'modelRuntime'
+  >,
+  projectRoot = host.projectRoot,
+): Promise<AgentDiscovery> {
+  const { ultimateRoot, userHome, modelRuntime } = host
+  const byReader = host.resource(
+    `agents.discovery-by-reader:${projectRoot}`,
+    () => new WeakMap<typeof discoverAgents, DiscoveryState>(),
+  )
+  const state = byReader.get(discoverAgents) ?? { snapshots: 0 }
+  byReader.set(discoverAgents, state)
+  return fileMemo(
+    {
+      paths: () => discoveryPaths(ultimateRoot, projectRoot, userHome),
+      read: () => discoverAgents(ultimateRoot, projectRoot, userHome, modelRuntime),
+      key: () => {
+        const replacedWhenModelsOrLoginsChange = modelRuntime.getAvailableSnapshot()
+        if (replacedWhenModelsOrLoginsChange !== state.snapshot) state.snapshots++
+        state.snapshot = replacedWhenModelsOrLoginsChange
+        return String(state.snapshots)
+      },
+    },
+    state,
+  )()
+}
+
 export async function discoverAgents(
   ultimateRoot: string,
   projectRoot: string,
@@ -653,10 +720,15 @@ export async function saveOverlay(
 
   if (!base.tools && form.tools) throw cannot('limit the tools of a definition that inherits all')
   if (base.tools && !form.tools) throw cannot('make it inherit every tool')
+  const baseDeny = base.denyTools ?? []
+  const undenied = baseDeny.filter((tool) => !form.denyTools?.includes(tool))
+  if (undenied.length) throw cannot(`allow ${undenied.join(', ')} again`)
   const removed = base.tools?.filter((tool) => !form.tools?.includes(tool)) ?? []
-  if (removed.length) throw cannot(`remove ${removed.join(', ')}`)
+  const denyTools = [...new Set([...(form.denyTools ?? []), ...removed])].filter(
+    (tool) => !baseDeny.includes(tool),
+  )
   const addTools =
-    form.tools?.filter((tool) => !base.tools?.includes(tool)) ??
+    form.tools?.filter((tool) => !base.tools?.includes(tool) && !denyTools.includes(tool)) ??
     (await readFile(path, 'utf8').then(
       (text) => {
         const kept = parseFrontmatter(text).frontmatter.addTools
@@ -667,10 +739,6 @@ export async function saveOverlay(
         throw error
       },
     ))
-  const baseDeny = base.denyTools ?? []
-  const undenied = baseDeny.filter((tool) => !form.denyTools?.includes(tool))
-  if (undenied.length) throw cannot(`allow ${undenied.join(', ')} again`)
-  const denyTools = (form.denyTools ?? []).filter((tool) => !baseDeny.includes(tool))
   if (denyTools.length) settings.push(`denyTools: ${toolList(denyTools)}`)
 
   const start = base.instructions.trim()
@@ -678,7 +746,7 @@ export async function saveOverlay(
   if (!text.startsWith(start)) throw cannot('change the instructions it starts with')
   const heading = `## ${scope === 'user' ? 'User' : 'Project'} additions`
   let body = text.slice(start.length).trim()
-  if (body.startsWith(heading)) body = body.slice(heading.length).trim()
+  if (body.split(/\r?\n/, 1)[0] === heading) body = body.slice(heading.length).trim()
 
   const overlay = `---\n${[`name: ${scalar(name)}`, `addTools: ${toolList(addTools)}`, ...settings].join('\n')}\n---\n${body ? `\n${body}\n` : ''}`
   parseOverlay(overlay, path, modelRuntime)

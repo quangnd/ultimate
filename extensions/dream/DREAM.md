@@ -11,22 +11,20 @@ A dream is ordinary work: one branch, its answer, the user's decisions, ordinary
 is no session to track. Dream's actions, called with codemode `tools.action({extension: 'dream', action: name, args})`: `prepare
 {chapter, learned, handoff}` and `stats` (tool numbers from the trace, no model). `stats` counts tool calls over the
 whole retained trace: about the last 7 days, or the newest 200,000 calls, whichever ends first. `debug trace` and
-`ultimate.trace` do not read that window whole: they return the newest rows only (the newest 100 by default for
-`ultimate.trace`, 50 for `debug trace`, at most 1000, and `debug trace` cuts its text at about 160 rows), so on a busy
-project a query can cover hours rather than days. For older failures and model errors, read conversation entries and
-`watchdog.failure` cards.
+`ultimate.trace` return at most 1000 rows per call (100 by default for `ultimate.trace`, 50 for `debug trace`, and
+`debug trace` cuts its text at about 160 rows), so pass `since`/`until` to read earlier windows across a busy project.
+Reduce trace rows and `stats` to the fields and failures you need before `store()`: it refuses values over 262,144
+characters of JSON, which 1000 raw rows exceed.
+For older failures and model errors, also read conversation entries and `watchdog.failure` cards.
 
 ## For @ultimate
 
 ### Start
 
-A dream starts when it is asked for, all the same way:
+A dream starts only when the user chooses it:
 
 - the user tells you to dream ("start dreaming", "let's dream", "time for a dream");
-- the user pressed Dream (a `dream.requested` input);
-- a built-in automation fired: "Dream before compaction" when your context passed its threshold (70% by default), or
-  "Dream after a pause" at 50% after the user was away 8 hours (its fire wakes you, and a `dream.requested` entry
-  beside it carries the ask).
+- the user pressed Dream, or Start on the dream ask (a `dream.requested` input).
 
 If a dream branch is already running, say so in one line and do nothing else. Otherwise, in that same turn, while your
 context still holds everything, write your **handoff**: what you worked on, what is still open (branches, questions,
@@ -40,6 +38,21 @@ Start one branch with `branch`, the handoff in its prompt:
 
 Name the memory slugs the user cares about most in it, always including the memory about the user (`about-<name>`).
 Then end your turn with one line to the user. Other work may keep running: the dream only reads.
+
+When the input carries a handoff you parked (below), start from it: add what changed since, and put the result in the
+branch's prompt.
+
+### Asked
+
+A built-in automation firing never starts a dream: "Dream before compaction" (your context passed 70% by default) and
+"Dream after a pause" (50% after the user was away 8 hours) open an Inbox item that asks the user "Start dreaming
+now?", with what is running and your context. Its fire wakes you with a `dream.asked` entry. In that turn write the
+same handoff as above and park it with dream's `park {handoff}` action (at most 12,000 characters), so compaction
+cannot lose it; start no branch, and end with one line. The user presses Start, Later (when nothing's running, in 2 h,
+tomorrow morning) or Skip; past 85% context the item warns that compaction is near, and nothing starts by itself. Only
+during a hands-off goal may you press Start in the user's place (dream's `start` action), and only while no other
+conversation is running; record it with `goal decide` like any other. Otherwise never call `start`, `later` or
+`skip`.
 
 ### Decide
 
@@ -71,9 +84,9 @@ On `dream.ready`, call `prepare` once:
 - `handoff`: a fresh handover, written now: what is open and how far each got, what landed from the dream, the
   decisions and the user's corrections, and what to do next (Markdown, at most 12,000 characters).
 
-It puts the Fall asleep card in your conversation and pins it in the status line. Then send the user one message: what
-the chapter carries, and that the card's Fall asleep button switches when they are ready. Only they press it; never
-call `asleep`. Fall asleep refuses while any conversation, branches included, is busy and names them; a branch still
+It puts the Fall asleep card in your conversation and pins it in the status line. Then tell the user in your final answer what
+the chapter carries, and that the card's Fall asleep button switches when they are ready. Only they press it. Fall
+asleep refuses while any conversation, branches included, is busy and names them; a branch still
 running is finished or stopped first, and one waiting on an answer should be named in the handover. `prepare` again
 replaces the card.
 
@@ -97,7 +110,7 @@ You coordinate the dream. You change nothing: no code, no memory, no settings. Y
    - a proposed name for the next chapter;
    - the proposals as one `Decisions:` block, one numbered item per proposal (`(a) do it; (b) skip.`), each naming its
      id, then `My picks:`.
-4. When @ultimate answers "ask the user", ask them with one card (`message {to: 'user', questions}`), the three
+4. When @ultimate answers "ask the user", ask them with one card (`ask {text, questions}`), the three
    learned lines first in its text and @ultimate's picks marked `recommended`; the answer wakes you, and @ultimate
    reads it too. Report it in one line.
 
