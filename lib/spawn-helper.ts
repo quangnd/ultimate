@@ -81,7 +81,7 @@ function serve() {
       })
     }
     const fail = (error: Error) => {
-      failure = error
+      failure ??= error
       child?.stdout?.destroy()
       child?.stderr?.destroy()
       finish()

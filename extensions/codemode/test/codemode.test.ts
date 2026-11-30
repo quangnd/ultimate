@@ -67,7 +67,15 @@ async function fixture() {
       .replace("'../../lib/agents.ts'", JSON.stringify(resolve('lib/agents.ts')))
       .replace("'../../lib/api-files.ts'", JSON.stringify(resolve('lib/api-files.ts'))),
   )
-  for (const file of ['api.ts', 'chapters.ts', 'models.ts', 'projects.ts', 'refs.ts', 'summary.ts'])
+  for (const file of [
+    'api.ts',
+    'chapter-worker.ts',
+    'chapters.ts',
+    'models.ts',
+    'projects.ts',
+    'refs.ts',
+    'summary.ts',
+  ])
     await cp(resolve('extensions/codemode', file), join(ultimateRoot, 'extensions/codemode', file))
   const options = {
     ultimateRoot,
@@ -164,8 +172,9 @@ it('keeps codemode guidance without repeating top-level tool schemas', async () 
   expect(text).toContain('act on them through tools.action({extension, action, args})')
   expect(text).toContain('at most 1000 models.classify/generateImages calls')
   expect(text).not.toContain('jev-1.14.0')
-  expect(text).toContain('declare const ultimate')
-  expect(text).toContain('entries(conversationId: number')
+  expect(text).toContain('ultimate.entries(conversationId, options?) — conversation history')
+  expect(text).toContain('extensions/codemode/README.md')
+  expect(text).not.toContain('declare const ultimate')
   expect(text).toContain('### `action`')
   expect(text).toContain('### `tell`')
   expect(agent.tools.map((tool) => tool.name)).toContain('read')
@@ -389,9 +398,9 @@ it('calls extension actions with caller context and rejects missing or disabled 
   )
   expect(defaults.value).toMatchObject({ args: null })
   for (const [extension, action, error] of [
-    ['missing', 'echo', 'Unknown extension action: missing/echo'],
-    ['action-test', 'missing', 'Unknown extension action: action-test/missing'],
-    ['action-test', 'toString', 'Unknown extension action: action-test/toString'],
+    ['missing', 'echo', 'Unknown extension: missing (cannot call missing/echo)'],
+    ['action-test', 'missing', 'Unknown action action-test/missing (available: echo, fail)'],
+    ['action-test', 'toString', 'Unknown action action-test/toString (available: echo, fail)'],
     ['action-test', 'fail', 'Action failed'],
   ]) {
     const failed = await run(
@@ -412,7 +421,7 @@ it('calls extension actions with caller context and rejects missing or disabled 
     `return await tools.action({extension: 'action-test', action: 'echo'});`,
   )
   expect(disabled.data.isError).toBe(true)
-  expect(disabled.text).toContain('Unknown extension action: action-test/echo')
+  expect(disabled.text).toContain('Extension action-test is disabled: cannot call action-test/echo')
   for (const name of ['action', 'tell']) {
     server.host.faux!.setResponses([
       fauxAssistantMessage([fauxToolCall(name, { extension: 'action-test', action: 'echo' })], {

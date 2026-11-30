@@ -33,6 +33,7 @@ import { Metadata } from './metadata.ts'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import { AgentDoc, LiveDoc } from '@earendil-works/pi-durable'
 import type { Access } from './request-security.ts'
+import type { Viewers } from './viewers.ts'
 import { EventFeed, eventLog, eventStatusReader, uiChange } from './events.ts'
 import { contractOutline } from '../lib/api-files.ts'
 import type { EventHost } from './events.ts'
@@ -64,6 +65,7 @@ export type ExtensionHost = Pick<
   | 'chapter'
 > & {
   access: Pick<Access, 'allow'>
+  viewers: Pick<Viewers, 'identify'>
   notice(message: string, options?: { untilSecretSet?: string }): void
   implement<S>(api: Api<string, S>, value: NoInfer<S>): void
   need<S>(api: Api<string, S>): S
@@ -102,7 +104,7 @@ export async function loadExtensions(
   vite: ViteDevServer,
   host: PreparedHost,
   changed: () => void | Promise<void>,
-  runtime: Pick<ExtensionHost, 'harness' | 'system' | 'conversations' | 'access'>,
+  runtime: Pick<ExtensionHost, 'harness' | 'system' | 'conversations' | 'access' | 'viewers'>,
   watch: Watch,
   notice: (message: string) => void = () => {},
   rebuildWeb: () => Promise<void> = async () => {},
@@ -237,6 +239,17 @@ export async function loadExtensions(
           return stop
         },
       },
+      viewers: {
+        identify: (viewerOf) => {
+          const remove = runtime.viewers.identify(viewerOf)
+          const stop = () => {
+            remove()
+            stops.delete(stop)
+          }
+          stops.add(stop)
+          return stop
+        },
+      },
       onOpen: (callback) => registerOpener(callback, sharedResource),
       onClose: (cleanup) => {
         if (sharedResource && published) cleanups.add(cleanup)
@@ -361,6 +374,26 @@ export async function loadExtensions(
   let open = false
   const cleanups = new Set<() => Promise<void>>()
   const resources = new Map<string, unknown>()
+  function actionError(name: string, action: string) {
+    const record = records.get(name)
+    if (!record) return `Unknown extension: ${name} (cannot call ${name}/${action})`
+    if (!record.enabled) {
+      const missing = record.offForMissing?.length
+        ? ` (requires ${record.offForMissing.join(', ')})`
+        : ''
+      return `Extension ${name} is disabled${missing}: cannot call ${name}/${action}`
+    }
+    if (record.server?.error) {
+      const reason = record.server.error.slice(0, 300)
+      return `Extension ${name} failed to load: ${reason} (cannot call ${name}/${action})`
+    }
+    if (!record.facets.server)
+      return `Extension ${name} has no server facet (cannot call ${name}/${action})`
+    const available = Object.keys(actions.get(name) ?? {}).toSorted()
+    return available.length
+      ? `Unknown action ${name}/${action} (available: ${available.join(', ')})`
+      : `Unknown action ${name}/${action} (extension defines no actions)`
+  }
   async function invoke(
     name: string,
     action: string,
@@ -375,7 +408,7 @@ export async function loadExtensions(
       throw new Error(`${name}/${action} is a user-only action`)
     const table = actions.get(name)
     const fn = table && Object.hasOwn(table, action) ? table[action] : undefined
-    if (!fn) throw new Error(`Unknown extension action: ${name}/${action}`)
+    if (!fn) throw new Error(actionError(name, action))
     if (
       conversationId !== undefined &&
       (!Number.isSafeInteger(conversationId) || conversationId < 1)
@@ -429,6 +462,7 @@ export async function loadExtensions(
     catalogue: () => apis.catalogue(),
     trace: trace.reader,
     access: runtime.access,
+    viewers: runtime.viewers,
     notice,
     onLoadError: (callback) => loadErrorListeners.add(callback),
     onBeforeLoad: (callback) => beforeLoad.add(callback),
@@ -954,6 +988,7 @@ export async function loadExtensions(
       const table = actions.get(name)
       return table && Object.hasOwn(table, action) ? table[action] : undefined
     },
+    actionError,
     invoke,
     doc: findDoc,
     catalogue: () => apis.catalogue(),

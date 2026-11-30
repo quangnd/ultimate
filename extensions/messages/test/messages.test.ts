@@ -38,6 +38,7 @@ import type { ActionContext } from '../../../server/actions.ts'
 import { Metadata } from '../../../server/metadata.ts'
 import { emit } from '../../../server/events.ts'
 import messagesExtension, { actions } from '../server.ts'
+import { MessageEntry } from '../../entries/refs.ts'
 import { sendResult } from '../delivery.ts'
 import { Serving, Started } from '../addresses.ts'
 import pauseExtension, { actions as pauseActions } from '../../pause/server.ts'
@@ -322,6 +323,17 @@ async function fixture(
         { stopReason: 'toolUse' },
       )
     }
+    if (last.role === 'user' && text === 'MESSAGEQUESTIONS')
+      return fauxAssistantMessage(
+        [
+          fauxToolCall('message', {
+            to: 'user',
+            text: 'Pick one',
+            questions: [{ text: 'Go?', kind: 'confirm' }],
+          }),
+        ],
+        { stopReason: 'toolUse' },
+      )
     if (last.role === 'user' && text === 'MESSAGEUSER')
       return fauxAssistantMessage([fauxToolCall('message', { to: 'user', text: 'Landed' })], {
         stopReason: 'toolUse',
@@ -911,6 +923,7 @@ it('answers questions to the user through answer cards or input in the sender co
   const second = await ask('Approve the preview?')
   await f.service().answer(first.id, 'Q: Which command?\nA: Both', context, {
     device: 'phone safari',
+    login: 'alice@example.com',
   })
   await f.opened.harness.waitForIdle(context)
   expect(await state(first.id)).toBe('answered')
@@ -934,6 +947,7 @@ it('answers questions to the user through answer cards or input in the sender co
       message: answer.id,
       length: 'Q: Which command?\nA: Both'.length,
       device: 'phone safari',
+      login: 'alice@example.com',
     },
     {
       conversation: f.recipient.id,
@@ -943,6 +957,14 @@ it('answers questions to the user through answer cards or input in the sender co
     },
   ])
   expect(JSON.stringify(inputs)).not.toContain('Which command')
+  // The answer is placed with who clicked it, so the asker's hooks can name the sender; the other answer carries none.
+  const delivered = (await f.recipient.context(context)).entries.filter(
+    (entry) => MessageEntry.is(entry) && entry.data.from === 'user',
+  )
+  expect(delivered.map((entry) => MessageEntry.is(entry) && entry.data.login)).toEqual([
+    undefined,
+    'alice@example.com',
+  ])
   await (await f.recipient.submit({ type: 'input', content: 'Yes' }, context)).wait(context)
   await (await f.opened.root.submit({ type: 'input', content: 'Elsewhere' }, context)).wait(context)
   await f.opened.close()
@@ -956,6 +978,15 @@ it('refuses a message to the user, and an ask from a script', async () => {
   ).wait(context)
   expect((await f.log())!.messages).toEqual([])
   expect(f.observed).toContainEqual(expect.stringContaining('call ask'))
+})
+// solidcraft #32904: message with questions failed with "questions: unknown field", naming no way to ask.
+it('refuses questions on message, naming the ask tool', async () => {
+  const f = await fixture()
+  await (
+    await f.opened.root.submit({ type: 'input', content: 'MESSAGEQUESTIONS' }, context)
+  ).wait(context)
+  expect((await f.log())!.messages).toEqual([])
+  expect(f.observed).toContainEqual(expect.stringContaining('with the ask tool'))
 })
 // #1179859: a landing report sent with message beside remember did not end the run, and the final answer repeated it.
 it('ends the run with an ask beside other calls, and its text answers the agent that woke the run', async () => {

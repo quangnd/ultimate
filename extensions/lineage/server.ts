@@ -55,7 +55,7 @@ import {
   Tally,
 } from './api.ts'
 import { ConversationsApi, Trees } from '../conversations/api.ts'
-import { Standing, Started } from '../subagents/api.ts'
+import { Standing, Started, Subagents } from '../subagents/api.ts'
 import { spawn } from 'node:child_process'
 import {
   CompactAction,
@@ -408,8 +408,16 @@ function lineage(host: ExtensionHost) {
               ?.answers[target]
             const answerAlreadyReplied =
               answerId !== 0 && (await host.want(Replies)?.replied(target, caller, answerId, ctx))
+            const children = await host.harness().snapshot(Subagents, caller, ctx)
+            const answerComesAsReport =
+              answerId !== 0 &&
+              (children?.agents[String(target)]?.reported.includes(answerId) ||
+                Object.values(children?.actions ?? {}).some(
+                  (action) => action.conversationId === target && action.status === undefined,
+                ))
             const callerHasNotReceivedAnswer =
               !answerAlreadyReplied &&
+              !answerComesAsReport &&
               (lastNotifiedAnswer === undefined || answerId > lastNotifiedAnswer)
             if (callerHasNotReceivedAnswer) break
             await awaitWithContext(targetEntryWrittenAfterSubscription.promise, ctx)
@@ -1359,7 +1367,7 @@ export default function lineageExtension(host: ExtensionHost) {
       defineTool({
         name: 'notify',
         description:
-          'Get told when conversation `id` finishes: once it and its subagents are idle (at once if it already is), you receive "#id finished" with its title and last answer. An answer you already received is not sent again: you are told when it next finishes. `wake` (default true) starts your next run with it; `wake: false` leaves it as a note you read with your next input. Calling it again for the same id replaces the earlier request.',
+          'Get told when conversation `id` finishes: once it and its subagents are idle (at once if it already is), you receive "#id finished" with its title and last answer. An answer you already received, as a reply or a subagent report, is not sent again: you are told when it next finishes. `wake` (default true) starts your next run with it; `wake: false` leaves it as a note you read with your next input. Calling it again for the same id replaces the earlier request.',
         parameters: obj({
           id: int({ minimum: 1 }),
           wake: opt(bool()),
@@ -1493,7 +1501,7 @@ export default function lineageExtension(host: ExtensionHost) {
       defineTool({
         name: 'remember',
         deferred: true,
-        description: `Change a root's project memory in one atomic batch. Memory is for what a future branch would get wrong without it: the user's way of working, standing decisions with their reason, lessons from real incidents; never what code, docs, git or your prompt show, one-off outcomes or tabled ideas. Limits, checked before anything is written: ${MEMORY_RULES}. One op over a limit refuses the whole batch, so count a line's characters before you send it and keep detail in the body. Ops are {op:'add', slug, kind: 'decision'|'fact'|'lesson', line, body, source?}, {op:'update', slug, kind?, line?, body?, source?} and {op:'delete', slug}; source is \`#<conversation>/<entry>\`. \`root\` defaults to your tree's root, or outside a tree to the project's only root.`,
+        description: `Change a root's project memory in one atomic batch. Memory is for what a future branch would get wrong without it: the user's way of working, standing decisions with their reason, lessons from real incidents, and kind 'archive' for a pointer to a shelved feature's archive entry (the archive skill); never what code, docs, git or your prompt show, one-off outcomes or tabled ideas. Limits, checked before anything is written: ${MEMORY_RULES}. One op over a limit refuses the whole batch, so count a line's characters before you send it and keep detail in the body. Ops are {op:'add', slug, kind: 'decision'|'fact'|'lesson'|'archive', line, body, source?}, {op:'update', slug, kind?, line?, body?, source?} and {op:'delete', slug}; source is \`#<conversation>/<entry>\`. \`root\` defaults to your tree's root, or outside a tree to the project's only root.`,
         parameters: obj({
           root: opt(int({ minimum: 1 })),
           ops: arr(
@@ -1504,7 +1512,7 @@ export default function lineageExtension(host: ExtensionHost) {
                 maxLength: 48,
                 description: 'kebab-case, at most 48 characters',
               }),
-              kind: opt(strEnum(['decision', 'fact', 'lesson'])),
+              kind: opt(strEnum(['decision', 'fact', 'lesson', 'archive'])),
               line: opt(
                 str({
                   maxLength: LINE_CHARS,
