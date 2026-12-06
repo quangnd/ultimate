@@ -11,7 +11,6 @@ import {
   useDocOf,
   useNow,
   useStore,
-  useTasks,
   useUiState,
   useAllProvided,
   useProvided,
@@ -25,7 +24,6 @@ import { MessagesDoc } from '../messages/refs.ts'
 import {
   conversationWait,
   emptyMessages,
-  useRemoteProgress,
   useUnderway,
   waitLabel,
   WaitTimers,
@@ -83,7 +81,6 @@ export function useSidebarData() {
   const workspaces = useDocOf(() => ROOT, WorkspacesDoc)
   const index = () => workspaces() ?? emptyWorkspaces
   const conversations = useConversations()
-  const tasks = useTasks()
   const standingIds = useDocOf(() => ROOT, StandingDoc)
   const ultimateId = () => standingIds()?.ultimate
   const parkedRuns = useProvided(ParkedRuns, () => null)
@@ -94,22 +91,14 @@ export function useSidebarData() {
   const underway = useUnderway()
   const [concludedIds] = useSidebarState<number[]>('concluded', [])
   const [seen] = useSidebarState<Record<string, number>>('seen', {})
+  const [seenSince] = useSidebarState<number | null>('seenSince', null)
   const [expanded, setExpanded] = useSidebarState<number[]>('expanded', [])
   const rootsDoc = useDocOf(() => ROOT, RootsDoc)
   const roots = createMemo(() => new Set(rootsDoc()?.roots))
   const byId = createMemo(
     () => new Map(conversations().map((conversation) => [conversation.id, conversation])),
   )
-  const foreground = createMemo(
-    () =>
-      new Set(
-        Object.values(tasks()?.tasks ?? {})
-          .filter((task) => !task.background)
-          .map((task) => task.conversationId),
-      ),
-  )
-  const busy = (id: ConversationId) =>
-    !parked(id) && (foreground().has(id) || row(id)?.runState === 'working')
+  const busy = (id: ConversationId) => !parked(id) && underway(id) === 'self'
   const byConversation = (id: ConversationId): SidebarConversation => ({
     ...byId().get(id)!,
     busy: busy(id),
@@ -122,16 +111,6 @@ export function useSidebarData() {
     return current?.id
   }
   const shownTop = createMemo(() => topOf(shownId()))
-  const working = createMemo(() => {
-    const result = new Map<ConversationId, 'self' | 'subagents'>()
-    for (const { id, parentConversationId, ownerTaskId } of conversations()) {
-      if (parentConversationId !== undefined && ownerTaskId === undefined) continue
-      if (!busy(id)) continue
-      const top = topOf(id)
-      if (top !== undefined) result.set(top, top === id ? 'self' : (result.get(top) ?? 'subagents'))
-    }
-    return result
-  })
   const hidden = createMemo(() => hiddenConversationIds(conversations(), concludedIds()))
   const topLevel = createMemo(() =>
     topLevelRows(conversations(), unlisted()).toSorted(newestInputFirst),
@@ -147,29 +126,21 @@ export function useSidebarData() {
     }
     return result
   })
-  const facts = (id: ConversationId, live = underway(id)) => ({
+  const facts = (id: ConversationId) => ({
     id,
     kind: 'other' as const,
     runState: row(id)?.runState,
-    busy: live,
+    busy: underway(id) !== undefined,
     parked: parked(id),
   })
-  const primaryWait = createMemo(() => {
-    const id = ultimateId()
-    return id === undefined
-      ? undefined
-      : conversationWait(
-          { id, kind: 'primary', runState: row(id)?.runState, busy: underway(id) },
-          log(),
-          timers(),
-        )
-  })
-  const remote = useRemoteProgress(() => {
-    const wait = primaryWait()
-    return wait?.on === 'remote' ? wait.project : undefined
-  })
-  const labelOf = (input: Parameters<typeof conversationWait>[0]) =>
-    waitLabel(conversationWait(input, log(), timers()), ultimateId(), primaryWait(), remote())
+  const unseen = (conversation: SidebarConversation) => {
+    const at =
+      seen()[conversation.id] ?? (conversation.branchOf ? (seenSince() ?? undefined) : undefined)
+    return at !== undefined && (conversation.answerAt ?? 0) > at && conversation.id !== shownId()
+  }
+  const labelOf = (input: Parameters<typeof conversationWait>[0]) => {
+    return waitLabel(conversationWait(input, log(), timers()))
+  }
   return {
     busy,
     byConversation,
@@ -182,11 +153,8 @@ export function useSidebarData() {
     log,
     now,
     parked,
-    primaryWait,
-    remote,
     roots,
     row,
-    seen,
     setExpanded,
     shownId,
     shownTop,
@@ -196,7 +164,7 @@ export function useSidebarData() {
     topLevel,
     ultimateId,
     underway,
-    working,
+    unseen,
   }
 }
 

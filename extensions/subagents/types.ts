@@ -5,5 +5,14 @@ export type AgentOrigin = {
   failed?: boolean
   sender: ConversationId
   entry?: EntryId
+  images?: number
   kind: 'instruction' | 'report'
+}
+
+export type SubagentCallDetails = {
+  conversationId: ConversationId
+  background?: true
+  yielded?: true
+  answerId?: EntryId
+  outcome?: 'answered' | 'unanswered'
 }

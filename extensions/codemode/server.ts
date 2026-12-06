@@ -1,5 +1,7 @@
+import { sideSession } from '../../lib/side-session.ts'
 import { join } from 'node:path'
 import { offsetEntryId } from '../../lib/ids.shared.ts'
+import { underwayOf } from '../../lib/underway.shared.ts'
 import type {
   ConversationId,
   Cursor,
@@ -56,6 +58,7 @@ import {
 } from './chapters.ts'
 import { chapterHolding } from '../../lib/chapters.ts'
 import type { EntriesOptions, HistoryRead, SearchOptions } from './chapters.ts'
+import { BackgroundGroups, PendingWork } from '../coding-tools/api.ts'
 import { ConversationsApi } from '../conversations/api.ts'
 import { MessagesApi } from '../messages/api.ts'
 import type { ResponseReceipt } from '../conversations/summary.ts'
@@ -169,10 +172,23 @@ function localReads(host: ExtensionHost, context: Context) {
     return matches
   }
   const listed = async () => {
-    const summaries = new Map(host.conversations().map((summary) => [summary.id, summary]))
-    const concluded = (await host.uiState(context))['ext.conversations.concluded']
-    const records = await conversations()
-    const done = concludedWithOwners(records, concluded)
+    const harness = host.harness()
+    const graph = await harness.watchTaskGraph(context)
+    await graph.stop()
+    const [ui, records, groups, work] = await Promise.all([
+      host.uiState(context),
+      conversations(),
+      harness.snapshot(BackgroundGroups, ROOT_CONVERSATION_ID, context),
+      harness.snapshot(PendingWork, ROOT_CONVERSATION_ID, context),
+    ])
+    const live = host.conversations()
+    const summaries = new Map(live.map((summary) => [summary.id, summary]))
+    const underway = underwayOf(live, {
+      started: groups?.started,
+      pending: work?.pending,
+      live: graph.value.tasks,
+    })
+    const done = concludedWithOwners(records, ui['ext.conversations.concluded'])
     return records.map((record) => {
       const summary = summaries.get(record.id)
       return {
@@ -184,6 +200,7 @@ function localReads(host: ExtensionHost, context: Context) {
           busy: summary.busy,
           inputAt: summary.inputAt,
         }),
+        underway: underway(record.id) !== undefined,
         ...(done.has(record.id) && { concluded: true }),
       }
     })
@@ -195,6 +212,7 @@ function localReads(host: ExtensionHost, context: Context) {
       return database ? readChapterOffThread(database, op, args, context.abortSignal) : live(args)
     }
   return {
+    system: () => host.system(),
     conversations: history('conversations', 0, () => listed()),
     entries: history('entries', 1, ([conversation, options]) =>
       entries(conversation, options as EntriesOptions),
@@ -260,8 +278,8 @@ function helpers(host: ExtensionHost): Helper[] {
   return [
     {
       name: 'system',
-      summary: '() — host, process and build',
-      execute: () => host.system(),
+      summary: '(options?) — host, process and build',
+      execute: read('system', 0),
     },
     {
       name: 'projects',
@@ -308,7 +326,8 @@ function helpers(host: ExtensionHost): Helper[] {
     },
     {
       name: 'conversations',
-      summary: '(options?) — stored conversations',
+      summary:
+        '(options?) — stored conversations; busy tracks own foreground work, underway includes owned subagents and background work',
       execute: read('conversations', 0),
     },
     {
@@ -462,7 +481,7 @@ export default function codemode(host: ExtensionHost) {
   const tellTool = defineTool({
     name: 'tell',
     description:
-      "Message another project's @ultimate (only @ultimate reaches it, as a message from you, never the user), as @ultimate only; with reply (default true) its answer returns to you as a reply. machine picks one instance when the project runs on several.",
+      "Send another project's @ultimate a one-way message (only @ultimate reaches it, as a message from you, never the user), as @ultimate only: send it and end your turn. Its answer, if any, arrives later as that project's own tell; reply: true is refused. machine picks one instance when the project runs on several.",
     parameters: obj({
       project: str({ minLength: 1 }),
       text: str({ minLength: 1 }),
@@ -544,7 +563,12 @@ export default function codemode(host: ExtensionHost) {
               SUMMARY_SYSTEM,
               task.input.input,
               AbortSignal.any([runtime.signal, AbortSignal.timeout(60_000)]),
-              { model, response, save: (received) => runtime.memo('response', received, ctx) },
+              {
+                model,
+                response,
+                session: await sideSession(runtime, runtime.conversationId, ctx),
+                save: (received) => runtime.memo('response', received, ctx),
+              },
             )
             if (response.stopReason === 'stop') summary = parseSummary(response.text)
           }

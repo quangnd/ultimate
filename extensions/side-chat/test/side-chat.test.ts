@@ -586,6 +586,21 @@ it('loads video_ask in a side chat fork even when the source has not loaded it',
   expect((await agent(fork.id)).tools.map((tool) => tool.name)).toContain('video_ask')
 })
 
+it('gives a fork the tools the side-chat definition names, also when its source lists fewer', async () => {
+  const f = await fixture()
+  const { source } = await secondSource(f, 'Finance')
+  await f.server.harness.commit(async (tx) => {
+    ;(await tx.doc(AgentDoc, source)).tools = ['read', 'bash', 'write', 'edit']
+  }, context)
+  const fork = await f.turn({ source, key: 'video', text: 'Discuss the video' })
+  const offered = (
+    await (await f.server.harness.conversation(fork.id, context))!.agent(context)
+  ).tools.map((tool) => tool.name)
+  expect(offered).toEqual(
+    expect.arrayContaining(['read', 'bash', 'video_ask', 'codemode', 'ui', 'side_chat_handoff']),
+  )
+})
+
 it('only the side chat fork has ui, and its requests name the page that sent the turn', async () => {
   const f = await fixture()
   const first = await f.turn({ key: 'one', text: 'start', page: 'voice-page' })
@@ -1015,6 +1030,7 @@ it("side_chat_handoff carries the user's own turns of this session in order, wit
   const [card] = await cards()
   expect(card.data).toMatchObject({
     words: ['make the sidebar quieter', 'and keep the badges', 'ship it today', call('First')],
+    device: 'desktop other',
   })
   expect(JSON.stringify(card.model)).toContain(
     "The user's words in the side chat, oldest first:\\n> make the sidebar quieter\\n> and keep the badges",
@@ -1022,9 +1038,21 @@ it("side_chat_handoff carries the user's own turns of this session in order, wit
 
   const next = await f.turn({ key: 'fresh', text: 'a new thought', session: first.id })
   expect(next.id).toBe(first.id)
-  await f.turn({ key: 'again', text: call('Second') })
+  const byAgent = await fetch(`${f.server.url}/api/extensions/side-chat/actions/turn`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: f.server.url,
+      'x-ultimate-source': 'agent',
+    },
+    body: JSON.stringify({ args: { key: 'again', text: call('Second') }, conversationId: f.main }),
+  })
+  expect(byAgent.status).toBe(200)
   await until(async () => (await cards()).length === 2)
-  expect((await cards())[1].data).toMatchObject({ words: ['a new thought', call('Second')] })
+  const second = (await cards())[1].data
+  expect(second).toMatchObject({ words: ['a new thought', call('Second')] })
+  // The last turn came from an agent, so the handoff names no person, not the earlier writer.
+  expect(second).not.toHaveProperty('device')
   expect((await f.action('end', { fork: first.id })).status).toBe(200)
   expect((await f.session())?.last).toMatchObject({ reason: 'fresh', handedOff: true })
 })

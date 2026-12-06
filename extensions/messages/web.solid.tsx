@@ -1,5 +1,6 @@
 import {
   AnswerSpeaker,
+  AnswerText,
   attention,
   ConversationKind,
   defineWebExtension,
@@ -7,8 +8,8 @@ import {
 } from '@/sdk/solid'
 import { CompactAnswer, MessageAnswerLabel, HiddenEntry } from './compact-answer.solid.tsx'
 import { scriptMessaged, threadRow, ultimateCompact } from './data.web.ts'
-import { JudgedAnswerLabel } from './judged.solid.tsx'
 import { MessageInput } from './message-input.solid.tsx'
+import { ReportText } from './report.solid.tsx'
 import { Speaker } from './speaker.solid.tsx'
 import { StretchSummary } from './stretch-summary.solid.tsx'
 import { BranchCall, MessageCall } from './tool-cards.solid.tsx'
@@ -53,9 +54,10 @@ export default defineWebExtension({
     thread: (row, docs) => threadRow(row, docs.board as MessagesData | null | undefined),
     summary: StretchSummary,
   },
-  answerLabels: [MessageAnswerLabel, JudgedAnswerLabel],
+  answerLabels: [MessageAnswerLabel],
   provides: [
     provide(AnswerSpeaker, Speaker),
+    provide(AnswerText, ReportText),
     provide(
       ConversationKind,
       (conversation) => () =>

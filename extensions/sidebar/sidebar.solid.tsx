@@ -35,11 +35,11 @@ import {
   plural,
   useConversationSummary,
   useDocOf,
+  useStore,
   useSystem,
   writerNow,
   writingAs,
 } from '@/sdk/solid'
-import { waitedOn } from '../../lib/waits.web.ts'
 import { ConcludeAction, ResumeAction } from '../conversations/refs.ts'
 import type { KeptWork } from '../conversations/types.ts'
 import {
@@ -48,13 +48,7 @@ import {
   hiddenConversationIds,
   useAgentTitle,
 } from '../conversations/ui.solid.tsx'
-import {
-  conversationState,
-  conversationWait,
-  stateTone,
-  stateWord,
-  waitingOnUser,
-} from '../messages/ui.solid.tsx'
+import { conversationState, stateTone, stateWord, waitingOnUser } from '../messages/ui.solid.tsx'
 import { StartedDoc } from '../messages/refs.ts'
 import { talkToUltimate } from '../subagents/ui.solid.tsx'
 import { PendingAction } from '../workspaces/refs.ts'
@@ -63,7 +57,7 @@ import { LanderState } from './lander.solid.tsx'
 import { RowEnd, UnderRow, UnderUltimate } from './points.web.ts'
 import { Project } from './project.solid.tsx'
 import { InFlight, inFlight, MemoryRow, StandingFlights } from './root.solid.tsx'
-import { ChildRow, Row, RowMenu, WaitLines } from './rows.solid.tsx'
+import { ChildRow, Row, RowMenu } from './rows.solid.tsx'
 import {
   shell,
   SidebarData,
@@ -115,7 +109,14 @@ function Tree() {
     const visit = (parent: ConversationId) => {
       for (const id of branches().get(parent) ?? []) {
         if (data.hidden().has(id)) continue
-        if (inFlight(data.byConversation(id), data.index(), data.working().has(id), landings()))
+        if (
+          inFlight(
+            data.byConversation(id),
+            data.index(),
+            data.underway(id) !== undefined,
+            landings(),
+          )
+        )
           open.add(id)
         visit(id)
       }
@@ -130,17 +131,6 @@ function Tree() {
     const started = useDocOf(() => id, StartedDoc)
     return () => ({ id, by: started()?.by })
   })
-  const standingFlights = createMemo(() => {
-    const standing = new Set(Object.values(data.standingIds() ?? {}))
-    const result = new Map<ConversationId, ConversationId[]>()
-    for (const starter of starters()) {
-      const { id, by } = starter()
-      if (by === undefined || by === data.ultimateId() || !standing.has(by)) continue
-      result.set(by, [...(result.get(by) ?? []), id])
-    }
-    return result
-  })
-  const nested = createMemo(() => new Set([...standingFlights().values()].flat()))
   const standingName = (id: ConversationId) =>
     Object.entries(data.standingIds() ?? {}).find(([, standing]) => standing === id)?.[0] ??
     `#${id}`
@@ -170,6 +160,17 @@ function Tree() {
         (a, b) => Number(b.label === 'lander') - Number(a.label === 'lander') || a.id - b.id,
       ),
   )
+  const standingFlights = createMemo(() => {
+    const shown = new Set(agents().map((agent) => agent.id))
+    const result = new Map<ConversationId, ConversationId[]>()
+    for (const starter of starters()) {
+      const { id, by } = starter()
+      if (by === undefined || !shown.has(by)) continue
+      result.set(by, [...(result.get(by) ?? []), id])
+    }
+    return result
+  })
+  const nested = createMemo(() => new Set([...standingFlights().values()].flat()))
   const summary = createMemo(() => {
     const id = data.shownTop()
     if (
@@ -458,7 +459,7 @@ function ConversationTree(props: TreeProps) {
           <StandingRow id={props.id} />
         </Match>
         <Match when={root()}>
-          <MemoryRow id={props.id} working={data.working().get(props.id) === 'self'} />
+          <MemoryRow id={props.id} working={data.busy(props.id)} />
         </Match>
       </Switch>
       <Show when={!props.nested}>
@@ -535,7 +536,7 @@ function StandingRow(props: { id?: ConversationId }) {
   )
   const title = useAgentTitle(name)
   const shown = () => props.id !== undefined && props.id === data.shownTop()
-  const busy = () => props.id !== undefined && data.working().has(props.id)
+  const busy = () => props.id !== undefined && data.underway(props.id) !== undefined
   const landing = () =>
     lander() &&
     data
@@ -553,7 +554,7 @@ function StandingRow(props: { id?: ConversationId }) {
           id,
           kind: isUltimate() ? ('primary' as const) : ('other' as const),
           runState: data.row(id)?.runState,
-          busy: busy() || data.underway(id),
+          busy: busy(),
           parked: data.parked(id),
         }
   })
@@ -565,22 +566,7 @@ function StandingRow(props: { id?: ConversationId }) {
         ? 'waits'
         : 'idle'
   })
-  const waits = createMemo(() => {
-    const current = facts()
-    return current &&
-      isUltimate() &&
-      state() === 'awaiting' &&
-      conversationWait(current, data.log(), data.timers())?.on === 'agent'
-      ? waitedOn(current.id, data.log().messages).map((id) => ({
-          id,
-          title: data.conversations().find((c) => c.id === id)?.title,
-          feature: data.row(id)?.feature,
-        }))
-      : []
-  })
   const label = createMemo(() => {
-    if (waits().length)
-      return `waits on ${waits().length === 1 ? 'a branch' : `${waits().length} branches`}`
     const current = facts()
     return current && data.labelOf(current)
   })
@@ -589,103 +575,98 @@ function StandingRow(props: { id?: ConversationId }) {
     else void talkToUltimate(shell)
   }
   return (
-    <>
-      <div
-        class={cn(
-          'group relative mx-2 flex h-12 items-center rounded-md transition-colors',
-          shown() ? 'bg-sidebar-accent' : 'hover:bg-sidebar-accent/50',
-        )}
-        data-conversation={props.id}
-        data-selected={shown() ? 'true' : undefined}
-        data-standing={name()}
-        data-ui="sidebar-row"
+    <div
+      class={cn(
+        'group relative mx-2 flex h-12 items-center rounded-md transition-colors',
+        shown() ? 'bg-sidebar-accent' : 'hover:bg-sidebar-accent/50',
+      )}
+      data-conversation={props.id}
+      data-selected={shown() ? 'true' : undefined}
+      data-standing={name()}
+      data-ui="sidebar-row"
+    >
+      <Button
+        aria-current={shown() ? 'true' : undefined}
+        aria-label={`Open standing @${name()}${lander() ? ` #${props.id}` : ''}`}
+        class="flex h-full min-w-0 flex-1 items-center justify-start gap-2.5 rounded-md pr-2 pl-2 text-left font-normal outline-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
+        onClick={open}
+        size={null}
+        variant={null}
       >
-        <Button
-          aria-current={shown() ? 'true' : undefined}
-          aria-label={`Open standing @${name()}${lander() ? ` #${props.id}` : ''}`}
-          class="flex h-full min-w-0 flex-1 items-center justify-start gap-2.5 rounded-md pr-2 pl-2 text-left font-normal outline-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
-          onClick={open}
-          size={null}
-          variant={null}
-        >
-          <AgentMark
-            name={name()}
-            presence={
-              state() === 'working' || landing() || (busy() && state() === 'waits')
-                ? 'working'
-                : state() === 'waits'
-                  ? 'waiting'
-                  : state() === 'awaiting'
-                    ? 'awaiting'
-                    : 'idle'
-            }
-            size="md"
-          />
-          <span class="flex min-w-0 flex-1 flex-col">
-            <span class="flex min-w-0 items-baseline gap-1.5">
-              <Show
-                when={title().brand}
-                fallback={
-                  <span class="truncate text-[13px] leading-5 font-semibold text-foreground">
-                    {title().title}
-                  </span>
-                }
-              >
-                <span
-                  class="truncate font-sans text-[11.5px] leading-5 font-semibold tracking-[0.28em] text-brand"
-                  data-ui="wordmark"
-                >
-                  ULTIMATE
+        <AgentMark
+          name={name()}
+          presence={
+            state() === 'working' || landing() || (busy() && state() === 'waits')
+              ? 'working'
+              : state() === 'waits'
+                ? 'waiting'
+                : state() === 'awaiting'
+                  ? 'awaiting'
+                  : 'idle'
+          }
+          size="md"
+        />
+        <span class="flex min-w-0 flex-1 flex-col">
+          <span class="flex min-w-0 items-baseline gap-1.5">
+            <Show
+              when={title().brand}
+              fallback={
+                <span class="truncate text-[13px] leading-5 font-semibold text-foreground">
+                  {title().title}
                 </span>
-              </Show>
-              <span class="shrink-0 font-mono text-[10px] text-muted-foreground/70">@{name()}</span>
-              <Show when={props.id}>
-                {(id) => (
-                  <span class="ml-auto self-center">
-                    <Provided point={RowEnd} input={{ conversation: id() }} />
-                  </span>
-                )}
-              </Show>
-            </span>
-            <span class="flex w-full min-w-0 items-center gap-2 pr-5 font-mono text-[10px] leading-4 text-muted-foreground">
-              <Show
-                when={lander() && props.id}
-                fallback={
-                  <>
-                    <Show
-                      when={state() === 'working' && props.id}
-                      fallback={
-                        <span class={cn('min-w-0 truncate', stateTone[state()])} title={label()}>
-                          {stateWord(state(), 0, label())}
-                        </span>
-                      }
-                    >
-                      {(id) => <StandingPhase id={id()} />}
-                    </Show>
-                    <Show when={latest()}>
-                      {(at) => (
-                        <span
-                          class="ml-auto shrink-0 text-muted-foreground/80"
-                          title={new Date(at()).toLocaleString()}
-                        >
-                          {formatAgo(at(), data.now())}
-                        </span>
-                      )}
-                    </Show>
-                  </>
-                }
+              }
+            >
+              <span
+                class="truncate font-sans text-[11.5px] leading-5 font-semibold tracking-[0.28em] text-brand"
+                data-ui="wordmark"
               >
-                {(id) => <LanderState id={id()} state={state()} />}
-              </Show>
-            </span>
+                ULTIMATE
+              </span>
+            </Show>
+            <span class="shrink-0 font-mono text-[10px] text-muted-foreground/70">@{name()}</span>
+            <Show when={props.id}>
+              {(id) => (
+                <span class="ml-auto self-center">
+                  <Provided point={RowEnd} input={{ conversation: id() }} />
+                </span>
+              )}
+            </Show>
           </span>
-        </Button>
-        <Show when={conversation()}>{(row) => <RowMenu conversation={row()} />}</Show>
-      </div>
-      <Show when={waits().length > 0}>
-        <WaitLines waits={waits()} />
-      </Show>
-    </>
+          <span class="flex w-full min-w-0 items-center gap-2 pr-5 font-mono text-[10px] leading-4 text-muted-foreground">
+            <Show
+              when={lander() && props.id}
+              fallback={
+                <>
+                  <Show
+                    when={state() === 'working' && props.id}
+                    fallback={
+                      <span class={cn('min-w-0 truncate', stateTone[state()])} title={label()}>
+                        {stateWord(state(), 0, label())}
+                      </span>
+                    }
+                  >
+                    {(id) => <StandingPhase id={id()} />}
+                  </Show>
+                  <Show when={latest()}>
+                    {(at) => (
+                      <span
+                        class="ml-auto shrink-0 text-muted-foreground/80"
+                        title={new Date(at()).toLocaleString()}
+                      >
+                        {formatAgo(at(), data.now())}
+                      </span>
+                    )}
+                  </Show>
+                </>
+              }
+            >
+              {(id) => <LanderState id={id()} state={state()} />}
+            </Show>
+          </span>
+        </span>
+      </Button>
+      <Show when={conversation()}>{(row) => <RowMenu conversation={row()} />}</Show>
+    </div>
   )
 }
 
@@ -698,6 +679,14 @@ export function Seen() {
   const id = useShownId()
   const summary = useConversationSummary(id)
   const [seen, setSeen] = useSidebarState<Record<string, number>>('seen', {})
+  const [since, setSince] = useSidebarState<number | null>('seenSince', null)
+  const hasUiState = useStore((state) => state.shared !== undefined)
+  createEffect(
+    () => hasUiState() && since() === null,
+    (unset) => {
+      if (unset) writingAs('app', () => setSince(Date.now()))
+    },
+  )
   createEffect(
     () => {
       const current = summary()

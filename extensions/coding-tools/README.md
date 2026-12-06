@@ -10,6 +10,11 @@ The events commit on their own right after the bash call, with its trace context
 
 Pi's coding tools and how the transcript shows them: `read` as a numbered, highlighted excerpt; `write` with its size and content; `edit` as a unified diff with old and new line numbers; `bash` as a terminal with streamed output, exit status, and duration. `bash-command.ts` parses the command with [unbash](https://github.com/webpro-nl/unbash) (display only): the card stays collapsed once finished (open while running or failed) and its header condenses the command to its programs: pipes as arrows, list operators between steps, repeats folded (`sed ×2 · rg → head`), a heredoc's target file, and a literal leading `cd` as the directory on the right. Expanded, each step gets a highlighted row and every heredoc body is highlighted by its target file or interpreter. Unparsable commands stay raw.
 
+`read`, `edit` and `write` calls on one file take turns in this process (`inFileTurn` in `server.ts`), in the order
+their paths resolve: Pi runs a round's calls in parallel, and its edit and write empty the file before writing it, so a
+`read` sent beside an `edit` of the same file used to see an empty file ("Offset 785 is beyond end of file (1 lines
+total)"). Pi's own queue orders only `edit` and `write`; `bash` and other processes take no turn.
+
 Bash calls without `timeout` have a 600-second tripwire ceiling. `ULTIMATE_BASH_TIMEOUT` overrides that default
 in seconds and is read at each call; it must be positive and finite. A tripwire timeout stops the process and reports
 how to request a longer explicit timeout. Explicit timeouts retain Pi's ordinary timeout error.
@@ -25,12 +30,14 @@ A bash call with `background: true` (dev servers, watchers) starts the command i
 `spawnGroup` (`lib/process-group.ts`) and returns at once with the group id, a log of its output and `kill -- -<pgid>`.
 The pid file and log live in `<home>/background/<conversation>/`, named after the Ultimate process that started them.
 After spawning, the call commits a check that the conversation and its owners are not concluded, together with the
-event `coding-tools.background-started`; a concluded conversation or a failed commit stops the new group at once.
-Concluding emits `conversations.concluded` with the conversation and every conversation it owns. The
-`stop-background` reactor reads both events in log order: it records started groups in the root's
-`coding-tools.background` document, and on a conclusion takes exactly the groups started before it into a durable
-effect that stops them and removes their files, so a resumed conversation keeps what it started since. Each open stops the groups an earlier process recorded, so a restart ends every background process; the agent starts it
-again. A pid is signalled only while its pid file still names it with the start time it recorded.
+group's entry in the root's `coding-tools.background` document (`BackgroundGroups` in `api.ts`) and the event
+`coding-tools.background-started`; a concluded conversation or a failed commit stops the new group at once. The
+document lists the groups that still run: the commit that reports a group's end removes it, and the lander
+counts a conversation with a group there as under way, so a landing leaves it open until the run after the exit.
+Concluding emits `conversations.concluded` with the conversation and every conversation it owns; the
+`stop-background` reactor takes their groups from the document into a durable effect that stops them and removes
+their files. Each open stops the groups an earlier process started and drops them from the document, so a restart
+ends every background process; the agent starts it again. A pid is signalled only while its pid file still names it with the start time it recorded.
 
 When a background group ends on its own or is killed, the process that started it writes one
 `coding-tools.background-ended` entry (`refs.ts`) to the conversation, keyed by the group's name: the command, the

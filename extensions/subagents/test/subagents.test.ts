@@ -47,9 +47,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { context, prepareHarness } from '../../../server/harness.ts'
 import { emit } from '../../../server/events.ts'
 import type { OpenHost } from '../../../server/harness.ts'
-import subagents, { actions } from '../server.ts'
+import subagents, { actions, Recovered } from '../server.ts'
 import watchdog from '../../watchdog/server.ts'
 import { ChildFailures, Runs, Standing, Started, Subagents } from '../api.ts'
+import { ConversationsApi } from '../../conversations/api.ts'
+import { concludedIn } from '../../conversations/projection.ts'
 import type { ActionContext } from '../../../server/actions.ts'
 import codemode from '../../codemode/server.ts'
 import { Metadata } from '../../../server/metadata.ts'
@@ -114,6 +116,13 @@ async function fixture(
   const services = apis()
   const need = <S>(api: Api<string, S>) =>
     services.provided.has(api.name) ? services.need(api) : idleNeed(api)
+  const idle = idleNeed(ConversationsApi)
+  services.implement(
+    ConversationsApi,
+    new Proxy(idle, {
+      get: (target, key) => (key === 'concludedIn' ? concludedIn : Reflect.get(target, key)),
+    }),
+  )
   const backend = subagents({
     projectSettings: () => projectSettings(prepared.projectRoot, prepared.userHome),
     ...prepared,
@@ -246,6 +255,10 @@ async function fixture(
       })
     if (last.role === 'user' && text === 'HOLD')
       return fauxAssistantMessage([fauxToolCall('hold', {})], { stopReason: 'toolUse' })
+    if (last.role === 'user' && /(^|\n)WORK$/.test(text))
+      return fauxAssistantMessage([fauxText('Read the code so far'), fauxToolCall('hold', {})], {
+        stopReason: 'toolUse',
+      })
     if (last.role === 'user' && text.startsWith('CALL '))
       return fauxAssistantMessage([fauxToolCall('subagent', JSON.parse(text.slice(5)))], {
         stopReason: 'toolUse',
@@ -277,6 +290,7 @@ async function fixture(
     userHome,
     errors,
     reopen: open,
+    lifecycle,
   }
 }
 async function call(opened: OpenHost, args: Record<string, unknown>) {
@@ -394,7 +408,7 @@ it('runs root -> forked review lead -> parallel leaves -> lead -> root with scop
   )!
   expect(JSON.stringify(leadTranscript.messages)).toContain('Available definitions')
   const invalid = await call(f.opened, { action: 'start', agent: 'invalid', task: 'reject' })
-  expect(invalid.text).toContain('subset of parent tools')
+  expect(invalid.text).toContain('invalid needs missing, which this agent lacks')
   await call(f.opened, { action: 'start', agent: 'omitted', task: 'no delegation' })
   const omittedId = (await children(f.opened)).at(-1)!.conversationId
   const omitted = (await f.opened.harness.conversation(omittedId, context))!
@@ -451,6 +465,37 @@ it('starts a definition with a named deferred tool loaded', async () => {
   expect((await child.agent(context)).tools.map(({ name }) => name)).toContain(tool.name)
 })
 
+// receptionist #12228: its review lead (read, bash, subagent) could never start a reviewer listing web_search.
+it('starts a team member that lists a tool its lead lacks once an overlay adds it to the lead, as the refusal says', async () => {
+  const tool = defineTool({
+    name: 'web_lookup',
+    description: 'Look something up',
+    parameters: obj({}),
+    execute: async () => ({ output: [] }),
+  })
+  const f = await fixture(defineExtension({ name: 'fixture', tools: [tool] }))
+  await writeFile(
+    join(f.ultimateRoot, 'agents/lead.md'),
+    '---\nname: lead\ndescription: lead\ntools: [read, bash, subagent]\n---\nLead.\n',
+  )
+  await writeFile(
+    join(f.ultimateRoot, 'agents/member.md'),
+    '---\nname: member\ndescription: member\ntools: [read, web_lookup]\n---\nReview.\n',
+  )
+  const team = `CALL ${JSON.stringify({ action: 'start', agent: 'member', task: 'Review' })}`
+  const refused = await call(f.opened, { action: 'start', agent: 'lead', task: team })
+  expect(refused.text).toContain(
+    "member needs web_lookup, which this agent lacks; a child gets only its parent's tools. Add them to lead: an overlay .ultimate/agents/lead.md with `addTools: [web_lookup]`",
+  )
+  await mkdir(join(f.userHome, '.ultimate/agents'), { recursive: true })
+  await writeFile(
+    join(f.userHome, '.ultimate/agents/lead.md'),
+    '---\nname: lead\naddTools: [web_lookup]\n---\n',
+  )
+  const started = await call(f.opened, { action: 'start', agent: 'lead', task: team })
+  expect(started.text).toContain('Child: Review')
+})
+
 it('makes an agent on the fly from the call, read-only without a worktree, and refuses a model without a login', async () => {
   const f = await fixture()
   const noLogin = await call(f.opened, {
@@ -481,7 +526,7 @@ it('makes an agent on the fly from the call, read-only without a worktree, and r
   expect(agent.instructions).toMatch(/^You were made for one task[\s\S]*List unused exports\.$/)
   expect(agent.cwd).toBe((await f.opened.root.agent(context)).cwd)
   expect(await f.opened.harness.snapshot(Runs, f.opened.root.id, context)).toEqual({
-    [child.conversationId]: { model: 'faux-1', adhoc: true },
+    [child.conversationId]: { model: 'faux-1', provider: 'faux', thinking: 'off', adhoc: true },
   })
   expect(await f.opened.harness.snapshot(Metadata, child.conversationId, context)).toMatchObject({
     label: 'dead-code scan',
@@ -520,37 +565,36 @@ it('refuses a coordinator subagent outside @ultimate, naming the fix: ask @ultim
   expect(await children(f.opened)).toHaveLength(1)
 })
 
-it('routes asynchronous leaf reports only to their lead, not the root', async () => {
-  const f = await fixture()
+it("routes a leaf's report only to its lead, and the lead's answer to it on to the root", async () => {
+  const f = await gatedFixture()
   await writeFile(
     join(f.ultimateRoot, 'agents/lead.md'),
-    '---\nname: lead\ndescription: Lead\ntools: [read, bash, subagent]\n---\nLead role\n',
+    '---\nname: lead\ndescription: Lead\ntools: [read, bash, subagent, hold]\n---\nLead role\n',
   )
   await call(f.opened, { action: 'start', agent: 'lead', task: 'Ready' })
   const leadId = (await children(f.opened))[0].conversationId
   await call(f.opened, {
     action: 'message',
     id: leadId,
-    text: `CALL ${JSON.stringify({ action: 'start', agent: 'scout', task: 'Leaf report', background: true })}`,
+    text: `CALL ${JSON.stringify({ action: 'start', agent: 'scout', task: 'HOLD', background: true })}`,
   })
   const lead = (await f.opened.harness.conversation(leadId, context))!
-  await until(async () => {
-    const view = await lead.context(context)
-    const delivered = view.entries.some((entry) => entry.kind === 'subagents.report')
-    return delivered
-  })
   await lead.waitForIdle(context)
-  const view = await lead.context(context)
-  const report = view.entries.find((entry) => entry.kind === 'subagents.report')!
-  expect(report).toBeDefined()
   const leafId = Object.values(
     (await f.opened.harness.snapshot(Subagents, leadId, context))!.agents,
   )[0].conversationId
-  expect(report.data).toMatchObject({
+  await until(async () => f.holding.has(leafId))
+  expect(await reports(f.opened)).toHaveLength(0)
+  f.childGate.release()
+  await until(async () => (await reports(f.opened)).length === 1)
+  const view = await lead.context(context)
+  expect(view.entries.find((entry) => entry.kind === 'subagents.report')!.data).toMatchObject({
     sender: leafId,
     kind: 'report',
   })
-  expect(await reports(f.opened)).toHaveLength(0)
+  expect((await reports(f.opened)).map((report) => report.data)).toMatchObject([
+    { sender: leadId, kind: 'report', body: expect.stringContaining('Report received') },
+  ])
   expect((await children(f.opened)).map((child) => child.conversationId)).toEqual([leadId])
 })
 
@@ -574,7 +618,9 @@ it('wait uses stored answer identity even when it differs from the configured pr
   )
   const result = await call(f.opened, { action: 'wait', id })
   expect(result.text).toBe('Returned model: actual/different-model\nProvider report')
-  expect(result.tool.model?.[0]).toMatchObject({ details: { answerId: answer.id } })
+  expect(result.tool.model?.[0]).toMatchObject({
+    details: { answerId: answer.id, outcome: 'answered' },
+  })
   expect((await (await f.opened.harness.conversation(id, context))!.agent(context)).model).toEqual({
     provider: 'faux',
     modelId: 'faux-1',
@@ -652,6 +698,28 @@ it('attributes durable instructions and reports across reopen and forks, never h
   const reopened = await f.reopen()
   const forkView = await (await reopened.harness.conversation(fork.id, context))!.context(context)
   expect(forkView.entries.find((entry) => entry.id === report.id)?.data).toEqual(report.data)
+})
+
+it('forwards the images of this turn with the brief a subagent starts from', async () => {
+  const f = await fixture()
+  const image = { type: 'image' as const, mimeType: 'image/png', data: 'iVBORw0KGgo0AAAA' }
+  const brief = { action: 'start', agent: 'scout', task: 'Judge the mockup', images: 'latest' }
+  await (
+    await f.opened.root.submit(
+      { type: 'input', content: [{ type: 'text', text: `CALL ${JSON.stringify(brief)}` }, image] },
+      context,
+    )
+  ).wait(context)
+  const [child] = await children(f.opened)
+  const conversation = (await f.opened.harness.conversation(child.conversationId, context))!
+  const instruction = (await conversation.context(context)).entries.find(
+    (entry) => entry.kind === 'subagents.instruction',
+  )!
+  expect(instruction.data).toMatchObject({ body: 'Judge the mockup', images: 1 })
+  expect(instruction.model?.[0].content).toEqual([
+    { type: 'text', text: 'Judge the mockup' },
+    image,
+  ])
 })
 
 async function children(opened: OpenHost) {
@@ -752,7 +820,6 @@ describe('provider error recovery', () => {
           JSON.stringify(entry.model).includes('recovered one-way answer'),
         ),
       ).toHaveLength(1)
-      expect((await children(resumed))[0].reported).toHaveLength(2)
       await resumed.close()
       hosts.splice(hosts.indexOf(resumed), 1)
       const again = await f.reopen()
@@ -792,7 +859,7 @@ describe('provider error recovery', () => {
       Object.values(
         (await f.opened.harness.snapshot(Subagents, f.opened.root.id, context))!.actions,
       ).map((action) => action.status),
-    ).toEqual(['given-up'])
+    ).toEqual(['failed'])
     expect(await reports(f.opened)).toHaveLength(0)
     expect(f.errors).toEqual([])
   })
@@ -877,11 +944,9 @@ describe('provider error recovery', () => {
         `[subagent ${child.conversationId} (scout) answered]`,
       )
       expect(delivered[0].model![0].content).toContain('manual continuation')
-      expect((await children(resumed))[0].reported).toHaveLength(1)
       expect(delivered[0].data).toMatchObject({
         sender: child.conversationId,
         kind: 'report',
-        entry: (await children(resumed))[0].reported[0],
       })
       await resumed.close()
       hosts.splice(hosts.indexOf(resumed), 1)
@@ -890,7 +955,6 @@ describe('provider error recovery', () => {
       expect(await reports(again)).toHaveLength(1)
       await call(again, { action: 'message', id: handle.id, text: 'reporter continuation' })
       await again.harness.waitForIdle(context)
-      expect((await children(again))[0].reported).toHaveLength(2)
       expect(
         (await reports(again)).filter((entry) =>
           JSON.stringify(entry.model).includes('reporter continuation'),
@@ -1010,11 +1074,12 @@ it('attributes real queued instructions and reports by submission identity and d
   await f.opened.root.submit({ type: 'input', content: 'HOLD' }, context)
   await until(async () => f.holding.has(1))
   f.childGate.release()
-  await until(
-    async () =>
-      (await f.opened.harness.snapshot(InboxDoc, f.opened.root.id, context))!.items.length > 0,
-  )
-  const report = (await f.opened.harness.snapshot(InboxDoc, f.opened.root.id, context))!.items[0]
+  const answerReport = async () =>
+    (await f.opened.harness.snapshot(InboxDoc, f.opened.root.id, context))!.items.find(
+      (item) => (item.entry?.data as { failed?: boolean } | undefined)?.failed === false,
+    )
+  await until(async () => (await answerReport()) !== undefined)
+  const report = (await answerReport())!
   expect(report.entry).toMatchObject({
     kind: 'subagents.report',
     data: { sender: child.conversationId, kind: 'report', failed: false },
@@ -1055,15 +1120,14 @@ describe('turns without an answer', () => {
       `Subagent ${other} ended its turn without an answer. Message it to continue.`,
     )
   })
-  it('wakes an idle parent with the answer to its one-way message, never to a reply-expecting one', async () => {
+  it('wakes an idle parent with the answer to its message', async () => {
     const f = await fixture()
     await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
     await until(async () => (await reports(f.opened)).length === 1)
     await f.opened.harness.waitForIdle(context)
     const [child] = await children(f.opened)
     const handle = (await f.opened.harness.conversation(child.conversationId, context))!
-    // What message delivery submits: a two-way message gets a reply, a one-way one nothing.
-    const deliver = async (id: number, reply: boolean, content: string) =>
+    const deliver = async (id: number, content: string) =>
       (
         await handle.submit(
           {
@@ -1071,16 +1135,19 @@ describe('turns without an answer', () => {
             content,
             entry: {
               kind: 'board.message',
-              data: { id, from: f.opened.root.id, text: content, reply, delivery: 'followUp' },
+              data: {
+                id,
+                from: f.opened.root.id,
+                text: content,
+                reply: false,
+                delivery: 'followUp',
+              },
             },
           },
           context,
         )
       ).wait(context)
-    await deliver(1, true, 'Question')
-    await f.opened.harness.waitForIdle(context)
-    expect(await reports(f.opened)).toHaveLength(1)
-    await deliver(2, false, 'Rebase and report')
+    await deliver(1, 'Rebase and report')
     await until(async () => (await reports(f.opened)).length === 2)
     expect((await reports(f.opened))[1].model?.[0]).toMatchObject({
       content: `[subagent ${child.conversationId} (scout) answered] Returned model: faux/faux-1\nChild: Rebase and report`,
@@ -1092,45 +1159,132 @@ describe('turns without an answer', () => {
     expect(last.model?.[0]).toMatchObject({ role: 'assistant' })
     expect(JSON.stringify(last.model)).toContain('Report received')
   })
-  it('reports the answer to the parent’s reply to the child’s question once, across reopen', async () => {
+  // A worker answered "still running", then its background test run woke it and its final answer was dropped.
+  it('reports the answer of a run its own background process woke after the call was answered', async () => {
     const f = await fixture()
     await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
     await until(async () => (await reports(f.opened)).length === 1)
     await f.opened.harness.waitForIdle(context)
     const [child] = await children(f.opened)
+    await call(f.opened, { action: 'message', id: child.conversationId, text: 'Finish and report' })
+    await until(async () => (await reports(f.opened)).length === 2)
+    await f.opened.harness.waitForIdle(context)
     const handle = (await f.opened.harness.conversation(child.conversationId, context))!
-    // What the Messages reply phase submits into the child after it asked a question with `message`.
-    const reply = async (id: number, from: number, content: string) =>
-      (
-        await handle.submit(
-          {
-            type: 'input',
-            requestId: `board-reply:${id}`,
-            whenBusy: 'steer',
-            content,
-            entry: {
-              kind: 'board.reply',
-              data: { id, re: id - 1, from, text: content, failed: false },
-            },
+    await (
+      await handle.submit(
+        {
+          type: 'input',
+          requestId: 'background-ended:tests',
+          content: 'Background process group 1 exited with code 0: pnpm test',
+          entry: {
+            kind: 'coding-tools.background-ended',
+            data: { command: 'pnpm test', pgid: 1, exitCode: 0, signal: null, log: '', tail: '' },
           },
+        },
+        context,
+      )
+    ).wait(context)
+    await until(async () => (await reports(f.opened)).length === 3)
+    expect(
+      (await reports(f.opened)).map((report) => (report.data as { body: string }).body),
+    ).toEqual([
+      expect.stringContaining('Child: Ready'),
+      expect.stringContaining('Child: Finish and report'),
+      expect.stringContaining('Child: Background process group 1 exited'),
+    ])
+  })
+  // Updating to the fix above restarted a host whose children had answered unreported for days: every answer arrived at once.
+  it('reports no answer that settled before recovery first ran on this database', async () => {
+    const f = await fixture()
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
+    await until(async () => (await reports(f.opened)).length === 1)
+    await f.opened.harness.waitForIdle(context)
+    const [child] = await children(f.opened)
+    await f.lifecycle.close()
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    for (const pgid of [1, 2, 3])
+      await (
+        await handle.submit(
+          { type: 'input', content: `Background process group ${pgid} exited` },
           context,
         )
       ).wait(context)
-    // Another conversation answering the child's question is not the parent's business.
-    await reply(2, f.opened.root.id + 1000, 'Sibling reply')
-    await f.opened.harness.waitForIdle(context)
-    expect(await reports(f.opened)).toHaveLength(1)
-    await reply(4, f.opened.root.id, 'Yes, proceed')
-    await until(async () => (await reports(f.opened)).length === 2)
-    expect((await reports(f.opened))[1].model?.[0]).toMatchObject({
-      content: `[subagent ${child.conversationId} (scout) answered] Returned model: faux/faux-1\nChild: Yes, proceed`,
-    })
-    await f.opened.harness.waitForIdle(context)
+    await f.opened.harness.commit(async (tx) => {
+      delete (await tx.doc(Recovered, ROOT_CONVERSATION_ID)).answersSince
+    }, context)
     await f.opened.close()
     hosts.splice(hosts.indexOf(f.opened), 1)
     const resumed = await f.reopen()
     await resumed.harness.waitForIdle(context)
-    expect(await reports(resumed)).toHaveLength(2)
+    expect(await reports(resumed)).toHaveLength(1)
+    const reopened = (await resumed.harness.conversation(child.conversationId, context))!
+    await (await reopened.submit({ type: 'input', content: 'later' }, context)).wait(context)
+    await until(async () => (await reports(resumed)).length === 2)
+    expect(((await reports(resumed))[1].data as { body: string }).body).toContain('Child: later')
+  })
+  it('reports an answer to an input that was still running when recovery first ran', async () => {
+    const f = await gatedFixture()
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
+    await until(async () => (await reports(f.opened)).length === 1)
+    await f.opened.harness.waitForIdle(context)
+    const [child] = await children(f.opened)
+    await f.lifecycle.close()
+    await f.opened.harness.commit(async (tx) => {
+      delete (await tx.doc(Recovered, ROOT_CONVERSATION_ID)).answersSince
+    }, context)
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    const running = await handle.submit({ type: 'input', content: 'HOLD' }, context)
+    await until(async () => f.holding.has(child.conversationId))
+    await f.lifecycle.open()
+    await f.lifecycle.close()
+    f.childGate.release()
+    await running.wait(context)
+    await f.opened.close()
+    hosts.splice(hosts.indexOf(f.opened), 1)
+    const resumed = await f.reopen()
+    await until(async () => (await reports(resumed)).length === 2)
+    await resumed.harness.waitForIdle(context)
+    expect(((await reports(resumed))[1].data as { body: string }).body).toContain(
+      'Result: released',
+    )
+  })
+  // A coordinator stopped a child while its reports still waited in the coordinator's inbox; each arrived after stop.
+  it('drops reports still queued for the parent when it stops the child', async () => {
+    const f = await gatedFixture()
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
+    await until(async () => (await reports(f.opened)).length === 1)
+    await f.opened.harness.waitForIdle(context)
+    const [child] = await children(f.opened)
+    const stop = await f.opened.root.submit(
+      {
+        type: 'input',
+        content: `CODE await tools.hold({}); text(await tools.subagent({action:'stop',id:${child.conversationId}}))`,
+      },
+      context,
+    )
+    await until(async () => f.holding.has(f.opened.root.id))
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    for (const pgid of [1, 2])
+      await (
+        await handle.submit(
+          { type: 'input', content: `Background process group ${pgid} exited` },
+          context,
+        )
+      ).wait(context)
+    await until(async () => {
+      const keys = Object.keys(
+        (await f.opened.harness.snapshot(Subagents, f.opened.root.id, context))!.actions,
+      ).filter((key) => key.startsWith('subagent-answer:'))
+      const queued = await f.opened.harness.commit(
+        async (tx) => Promise.all(keys.map((key) => tx.submissionByRequest(f.opened.root.id, key))),
+        context,
+      )
+      return queued.filter((report) => report?.status === 'queued').length === 2
+    })
+    f.parentGate.release()
+    await stop.wait(context)
+    await f.opened.harness.waitForIdle(context)
+    expect(await reports(f.opened)).toHaveLength(1)
   })
   it('reports a one-way message answer once while a later queued follow-up is pending', async () => {
     const f = await gatedFixture()
@@ -1186,22 +1340,27 @@ describe('turns without an answer', () => {
     // The human stops the child in its own conversation, then tells it to continue.
     const handle = (await f.opened.harness.conversation(child.conversationId, context))!
     await handle.abort(context)
+    await until(async () => (await reports(f.opened)).length === 1)
     await f.opened.harness.waitForIdle(context)
-    expect(await reports(f.opened)).toHaveLength(0)
     expect((await call(f.opened, { action: 'wait', id: child.conversationId })).text).toMatch(
       /ended its turn without an answer/,
     )
     await (await handle.submit({ type: 'input', content: 'continue' }, context)).wait(context)
-    await until(async () => (await reports(f.opened)).length === 1)
-    expect((await reports(f.opened))[0].model?.[0]).toMatchObject({
-      content: `[subagent ${child.conversationId} (scout) answered] Returned model: faux/faux-1\nChild: continue`,
-    })
+    await until(async () => (await reports(f.opened)).length === 2)
+    expect((await reports(f.opened)).map((report) => report.model?.[0])).toMatchObject([
+      {
+        content: `[subagent ${child.conversationId} failed: stopped by the user before it answered]`,
+      },
+      {
+        content: `[subagent ${child.conversationId} (scout) answered] Returned model: faux/faux-1\nChild: continue`,
+      },
+    ])
     await f.opened.harness.waitForIdle(context)
     await f.opened.close()
     hosts.splice(hosts.indexOf(f.opened), 1)
     const resumed = await f.reopen()
     await resumed.harness.waitForIdle(context)
-    expect(await reports(resumed)).toHaveLength(1)
+    expect(await reports(resumed)).toHaveLength(2)
   })
   it('reports a child continuation that answered before its interrupted reporter settled', async () => {
     const held = { ...gate(), entered: false, phase: 'settled' }
@@ -1239,11 +1398,8 @@ describe('turns without an answer', () => {
         'interrupted',
         'done',
       ])
-      await expect(
-        until(async () => (await reports(f.opened)).length >= 2, 1000),
-      ).resolves.toBeUndefined()
+      await until(async () => (await reports(f.opened)).length === 3)
       const delivered = (await reports(f.opened)).map((report) => report.data)
-      expect(delivered).toHaveLength(2)
       expect(delivered).toEqual(
         expect.arrayContaining(
           ['continue before settlement', 'second parent request'].map((text) =>
@@ -1255,6 +1411,9 @@ describe('turns without an answer', () => {
           ),
         ),
       )
+      expect(delivered.filter((report) => (report as { failed?: boolean }).failed)).toEqual([
+        expect.objectContaining({ body: 'Failed: stopped by the user before it answered' }),
+      ])
     } finally {
       held.release()
     }
@@ -1288,9 +1447,7 @@ describe('turns without an answer', () => {
       await Promise.all(
         pending.map(({ reporter }) => resumed.harness.waitForTask(reporter, context)),
       )
-      await expect(
-        until(async () => (await reports(resumed)).length >= 2, 1000),
-      ).resolves.toBeUndefined()
+      await until(async () => (await reports(resumed)).length === 3)
       await resumed.harness.waitForIdle(context)
       expect((await reports(resumed)).map((report) => report.data)).toEqual(
         expect.arrayContaining(
@@ -1299,10 +1456,170 @@ describe('turns without an answer', () => {
           ),
         ),
       )
-      expect(await reports(resumed)).toHaveLength(2)
+      expect(await reports(resumed)).toHaveLength(3)
     } finally {
       held.release()
     }
+  })
+  it('reports a failed run that the parent’s message started, once, across reopen', async () => {
+    const f = await fixture(undefined, undefined, undefined, (transcript) =>
+      transcript.messages.at(-1)?.role === 'user' && transcript.messages.at(-1)?.content === 'fail'
+        ? fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'invalid model' })
+        : undefined,
+    )
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
+    await until(async () => (await reports(f.opened)).length === 1)
+    await f.opened.harness.waitForIdle(context)
+    const [child] = await children(f.opened)
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    await (
+      await handle.submit(
+        {
+          type: 'input',
+          content: 'fail',
+          entry: {
+            kind: 'board.message',
+            data: { id: 1, from: f.opened.root.id, text: 'fail', reply: false },
+          },
+        },
+        context,
+      )
+    ).wait(context)
+    await until(async () => (await reports(f.opened)).length === 2)
+    expect((await reports(f.opened))[1]).toMatchObject({
+      model: [{ content: `[subagent ${child.conversationId} failed: model_error: invalid model]` }],
+      data: { failed: true, body: 'Failed: model_error: invalid model' },
+    })
+    await f.opened.harness.waitForIdle(context)
+    await f.opened.close()
+    hosts.splice(hosts.indexOf(f.opened), 1)
+    const resumed = await f.reopen()
+    await resumed.harness.waitForIdle(context)
+    expect(await reports(resumed)).toHaveLength(2)
+  })
+  it('reports a person’s Stop with what the child said so far, once, and nothing for the parent’s stop', async () => {
+    const f = await gatedFixture()
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'WORK', background: true })
+    const [child] = await children(f.opened)
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    await until(async () => f.holding.has(child.conversationId))
+    await handle.abort(context)
+    await until(async () => (await reports(f.opened)).length === 1)
+    const stopped = {
+      model: [
+        {
+          content: `[subagent ${child.conversationId} failed: stopped by the user before it answered]\nIts last message:\nRead the code so far`,
+        },
+      ],
+      data: {
+        failed: true,
+        body: 'Failed: stopped by the user before it answered\n\nIts last message:\nRead the code so far',
+      },
+    }
+    expect((await reports(f.opened))[0]).toMatchObject(stopped)
+    // A run the parent's own message started reports a person's Stop too, and the parent's stop not at all.
+    const message = (id: number) =>
+      handle.submit(
+        {
+          type: 'input',
+          content: 'WORK',
+          entry: {
+            kind: 'board.message',
+            data: { id, from: f.opened.root.id, text: 'WORK', reply: false },
+          },
+        },
+        context,
+      )
+    f.holding.clear()
+    await message(1)
+    await until(async () => f.holding.has(child.conversationId))
+    expect((await call(f.opened, { action: 'stop', id: child.conversationId })).text).toBe(
+      `Stopped ${child.conversationId}.`,
+    )
+    f.holding.clear()
+    await message(2)
+    await until(async () => f.holding.has(child.conversationId))
+    await handle.abort(context)
+    await until(async () => (await reports(f.opened)).length === 2)
+    await f.opened.harness.waitForIdle(context)
+    expect((await reports(f.opened))[1]).toMatchObject(stopped)
+    await f.opened.close()
+    hosts.splice(hosts.indexOf(f.opened), 1)
+    const resumed = await f.reopen()
+    await resumed.harness.waitForIdle(context)
+    expect(await reports(resumed)).toHaveLength(2)
+  })
+  it('stops the one reporter of an answer two inputs share, so nothing is reported after stop', async () => {
+    const open = gate()
+    open.release()
+    const held = { promise: open.promise, entered: false }
+    const f = await gatedFixture(held)
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
+    await until(async () => (await reports(f.opened)).length === 1)
+    await f.opened.harness.waitForIdle(context)
+    const closed = gate()
+    held.promise = closed.promise
+    held.entered = false
+    const [child] = await children(f.opened)
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    const first = await handle.submit({ type: 'input', content: 'HOLD' }, context)
+    await until(async () => f.holding.has(child.conversationId))
+    const second = await handle.submit(
+      { type: 'input', content: 'steered', whenBusy: 'steer' },
+      context,
+    )
+    f.childGate.release()
+    await first.wait(context)
+    await second.wait(context)
+    await until(async () => held.entered)
+    expect((await call(f.opened, { action: 'stop', id: child.conversationId })).text).toBe(
+      `Stopped ${child.conversationId}.`,
+    )
+    closed.release()
+    await f.opened.harness.waitForIdle(context)
+    await f.opened.close()
+    hosts.splice(hosts.indexOf(f.opened), 1)
+    const resumed = await f.reopen()
+    await resumed.harness.waitForIdle(context)
+    expect(await reports(resumed)).toHaveLength(1)
+  })
+  it("reports nothing after stop when a steered wake shares the stopped call's answer, and a later wake still reports", async () => {
+    const open = gate()
+    open.release()
+    const held = { promise: open.promise, entered: false }
+    const f = await gatedFixture(held)
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'Ready', background: true })
+    await until(async () => (await reports(f.opened)).length === 1)
+    await f.opened.harness.waitForIdle(context)
+    const closed = gate()
+    held.promise = closed.promise
+    held.entered = false
+    const [child] = await children(f.opened)
+    await call(f.opened, { action: 'message', id: child.conversationId, text: 'HOLD' })
+    await until(async () => f.holding.has(child.conversationId))
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    const wake = await handle.submit(
+      { type: 'input', content: 'tests ended', whenBusy: 'steer' },
+      context,
+    )
+    f.childGate.release()
+    await wake.wait(context)
+    await until(async () => held.entered)
+    expect((await call(f.opened, { action: 'stop', id: child.conversationId })).text).toBe(
+      `Stopped ${child.conversationId}.`,
+    )
+    await f.opened.close()
+    hosts.splice(hosts.indexOf(f.opened), 1)
+    const resumed = await f.reopen()
+    closed.release()
+    await resumed.harness.waitForIdle(context)
+    expect(await reports(resumed)).toHaveLength(1)
+    const reopened = (await resumed.harness.conversation(child.conversationId, context))!
+    await (await reopened.submit({ type: 'input', content: 'later' }, context)).wait(context)
+    await until(async () => JSON.stringify(await reports(resumed)).includes('Child: later'))
+    expect(
+      (await reports(resumed)).map((report) => (report.data as { body: string }).body),
+    ).toEqual([expect.stringContaining('Child: Ready'), expect.stringContaining('Child: later')])
   })
   it('keeps a child-side stop when the parent stops the child during the report, and reports the next answer', async () => {
     const held = { ...gate(), entered: false }
@@ -1425,7 +1742,6 @@ describe('subagents', () => {
       await until(async () => (await reports(f.opened)).length === 1)
       await f.opened.harness.waitForIdle(context)
       expect(await reports(f.opened)).toHaveLength(1)
-      expect((await children(f.opened))[0].reported).toHaveLength(action === 'message' ? 2 : 1)
       await call(f.opened, { action: 'wait', id })
       expect(await reports(f.opened)).toHaveLength(1)
     },
@@ -1669,7 +1985,13 @@ describe('subagents', () => {
     expect(await submission.status(context)).toMatchObject({ status: 'placed' })
     f.childGate.release()
     expect(await submission.wait(context)).toMatchObject({ status: 'done' })
-    expect(await reports(resumed)).toHaveLength(0)
+    // The person's Stop came before the parent's stop reached the run: both it and the newer run's answer report once.
+    await until(async () => (await reports(resumed)).length === 2)
+    await resumed.harness.waitForIdle(context)
+    expect((await reports(resumed)).map((report) => report.data)).toMatchObject([
+      { failed: true, body: 'Failed: stopped by the user before it answered' },
+      { failed: false, body: expect.stringContaining('Result: released') },
+    ])
     expect(f.errors).toEqual([])
   })
 
@@ -1719,7 +2041,6 @@ describe('subagents', () => {
     await until(async () => (await reports(resumed)).length === 2)
     await resumed.harness.waitForIdle(context)
     expect(await reports(resumed)).toHaveLength(2)
-    for (const child of await children(resumed)) expect(child.reported).toHaveLength(1)
   })
 
   it('lets the parent message and explicitly stop a foreground child after yielding', async () => {
@@ -1777,7 +2098,6 @@ describe('subagents', () => {
     const delivered = await reports(f.opened)
     expect(delivered).toHaveLength(1)
     expect(JSON.stringify(delivered)).toContain('Child: keep this answer')
-    expect((await children(f.opened))[0].reported).toHaveLength(1)
   })
   it('forks before the calling assistant, keeps child configuration and starts with empty agents', async () => {
     const requests: Parameters<FauxResponseFactory>[0][] = []
@@ -2374,6 +2694,51 @@ describe('subagents', () => {
       definition: { description: 'Helps more', addTools: ['debug'] },
     })
   })
+  it('saves into the last overlay file a scope already has for the definition', async () => {
+    const { prepared, resource, opened, userHome } = await fixture()
+    const ctx = {
+      host: {
+        ...prepared,
+        harness: () => opened.harness,
+        resource,
+      },
+    } as unknown as ActionContext
+    new ProjectTrustStore(join(userHome, '.ultimate')).set(prepared.projectRoot, true)
+    const project = join(prepared.projectRoot, '.ultimate/agents')
+    await mkdir(project, { recursive: true })
+    const save = (name: string, description: string, instructions: string, tools?: string[]) =>
+      actions.saveDefinition(
+        {
+          name,
+          scope: 'project',
+          frontmatter: { description, thinking: 'high', resident: false, ...(tools && { tools }) },
+          instructions,
+        },
+        ctx,
+      )
+    const thinkingOf = async (name: string) =>
+      (await actions.definition({ name }, ctx)).definition?.thinking
+
+    const auditor = '---\nname: auditor\ndescription: Audits\n---\nAudit it.\n'
+    await writeFile(join(project, 'auditor.md'), auditor)
+    await writeFile(
+      join(project, 'auditor.team.md'),
+      '---\nname: auditor\naddTools: []\nthinking: low\n---\n',
+    )
+    await save('auditor', 'Audits', 'Audit it.')
+    expect(await thinkingOf('auditor')).toBe('high')
+    expect(await readFile(join(project, 'auditor.md'), 'utf8')).toBe(auditor)
+
+    const first = '---\nname: scout\naddTools: []\nthinking: low\n---\n'
+    await writeFile(join(project, 'scout.md'), first)
+    await writeFile(
+      join(project, 'scout.team.md'),
+      '---\nname: scout\naddTools: []\nthinking: medium\n---\n',
+    )
+    await save('scout', 'Search', 'Original instructions', ['read', 'bash'])
+    expect(await thinkingOf('scout')).toBe('high')
+    expect(await readFile(join(project, 'scout.md'), 'utf8')).toBe(first)
+  })
   it('foreground returns the answer, exposes child details, inherits the parent and rereads scout on next start', async () => {
     const { opened, ultimateRoot } = await fixture()
     const result = await call(opened, { action: 'start', agent: 'scout', task: 'facts' })
@@ -2476,7 +2841,6 @@ describe('subagents', () => {
     await call(resumed, { action: 'message', id: child.conversationId, text: 'another' })
     await until(async () => (await reports(resumed)).length === 2)
     await resumed.root.waitForIdle(context)
-    expect((await children(resumed))[0].reported).toHaveLength(2)
   })
   it('delivers a background answer as a steer while the parent is in a tool round', async () => {
     let releaseParent!: () => void

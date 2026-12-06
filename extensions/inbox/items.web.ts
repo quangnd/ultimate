@@ -3,7 +3,7 @@ import type { Nodes } from 'mdast'
 import remarkGfm from 'remark-gfm'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
-import { openQuestion } from '../../lib/message-state.shared.ts'
+import { closedWord, openQuestion } from '../../lib/message-state.shared.ts'
 import type { Message } from '../messages/refs.ts'
 import type { InboxItem } from './points.web.ts'
 
@@ -75,6 +75,23 @@ export function selectionAfterChange(
   if (linkStillLoading) return undefined
   const successor = shown(entries, selected)
   return successor && { key: successor.key, at: successor.at, open: selected.open }
+}
+
+export type CardMention = {
+  message: Message
+  from: ConversationId
+  state: 'waiting' | 'answered' | 'dismissed' | 'replaced' | 'closed' | undefined
+}
+
+export function cardMention(messages: readonly Message[], id: number): CardMention | undefined {
+  const message = messages.find((candidate) => candidate.id === id)
+  if (message?.to !== 'user' || typeof message.from !== 'number') return undefined
+  const state = openQuestion(message)
+    ? 'waiting'
+    : message.state === 'answered' || message.state === 'dismissed'
+      ? (closedWord(message) ?? message.state)
+      : undefined
+  return { message, from: message.from, state }
 }
 
 export const previewUrl = (text: string) =>

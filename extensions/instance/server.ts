@@ -20,7 +20,9 @@ import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'nod
 import { createHash, randomUUID } from 'node:crypto'
 import type { Context } from '@earendil-works/chord/context'
 import { int, nullable, obj, opt, str } from '@earendil-works/pi-schema'
+import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import { strEnum } from '../../lib/schema.ts'
+import { privateModelsStore } from '../../lib/project-paths.ts'
 import { defineExtension, defineTool, section } from '@earendil-works/pi-durable'
 import type { ExtensionAction } from '../../server/actions.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
@@ -43,6 +45,7 @@ import { within } from '../../lib/timers.shared.ts'
 import { notOnWindows } from '../../lib/platform.ts'
 import type { Group, GroupProcess } from '../../lib/process-group.ts'
 import { Previews } from '../conversations/api.ts'
+import { InstanceApi } from './api.ts'
 import { ListAction } from './refs.ts'
 import { readSettings, userSettingsPath } from '../../lib/settings.ts'
 import { readFamilies } from '../../lib/families-settings.ts'
@@ -97,6 +100,18 @@ const PRIVATE_CONFIG_COPIES = [
   'extensions',
 ]
 
+const PRIVATE_PI_COPIES = ['models.json', 'settings.json']
+
+async function seedPiAgent(from: string, to: string) {
+  await mkdir(to, { recursive: true, mode: 0o700 })
+  for (const name of (await readdir(from).catch(ignoring(isMissing))) ?? [])
+    if (PRIVATE_PI_COPIES.includes(name))
+      await cp(join(from, name), join(to, name), { dereference: true })
+    else await symlink(join(from, name), join(to, name))
+}
+
+const withoutVendored = (source: string) => !['.git', 'node_modules'].includes(basename(source))
+
 export async function seedUserHome(from: string, to: string) {
   const source = join(from, '.ultimate')
   await mkdir(dirname(to), { recursive: true })
@@ -111,8 +126,13 @@ export async function seedUserHome(from: string, to: string) {
         dereference: true,
         errorOnExist: true,
         force: false,
+        filter: withoutVendored,
       })
     }
+    const userCatalog = join(getAgentDir(), 'models-store.json')
+    if (await lstat(userCatalog).catch(ignoring(isMissing)))
+      await cp(userCatalog, privateModelsStore(staging), { dereference: true })
+    await seedPiAgent(getAgentDir(), join(staging, '.pi/agent'))
     await makeOwnerWritable(target)
     await symlink(join(source, 'tailscale.json'), join(target, 'tailscale.json'))
     await rename(staging, to)
@@ -166,6 +186,7 @@ export function previewEnv(
     project: string
     userHome: string
     ownerPid: number
+    parentOrigins?: string[]
     model?: string
     git?: { common: string; branch: string; config: string }
   },
@@ -187,6 +208,7 @@ export function previewEnv(
             'ULTIMATE_CLOUD_MACHINE',
             'ULTIMATE_MODEL',
             'ULTIMATE_PREVIEW_BRANCH',
+            'ULTIMATE_PREVIEW_PARENT_ORIGINS',
           ].includes(key),
       ),
     ),
@@ -194,9 +216,13 @@ export function previewEnv(
     ULTIMATE_PROJECT: options.project,
     HOME: options.userHome,
     ULTIMATE_USER_HOME: options.userHome,
+    PI_CODING_AGENT_DIR: join(options.userHome, '.pi/agent'),
     ULTIMATE_PORT: '0',
     ULTIMATE_NO_OPEN: '1',
     ULTIMATE_INSTANCE_OWNER: String(options.ownerPid),
+    ...(options.parentOrigins?.length && {
+      ULTIMATE_PREVIEW_PARENT_ORIGINS: JSON.stringify(options.parentOrigins),
+    }),
     ...(options.model ? { ULTIMATE_MODEL: options.model } : {}),
     ...(options.git
       ? {
@@ -330,22 +356,26 @@ async function tailnet(host: Pick<ExtensionHost, 'want' | 'userHome'>) {
   )
 }
 
+async function listedPreviews(
+  host: Pick<ExtensionHost, 'resource' | 'onClose' | 'home' | 'want' | 'userHome'>,
+) {
+  const addresses = await tailnet(host)
+  return [...running(host).values()]
+    .filter((item) => item.url && item.conversationId !== undefined)
+    .map((item) => ({
+      ...listed({ ...item, conversationId: item.conversationId! }),
+      running: live(item),
+      ...(live(item) && addresses.has(item.pid) && { tailnet: addresses.get(item.pid) }),
+    }))
+}
+
 export const actions: Record<string, ExtensionAction> = {
-  list: implementAction(ListAction, async (_args, { host }) => {
-    const addresses = await tailnet(host)
-    return [
-      ...[...running(host).values()]
-        .filter((item) => item.url && item.conversationId !== undefined)
-        .map((item) => ({
-          ...listed({ ...item, conversationId: item.conversationId! }),
-          running: live(item),
-          ...(live(item) && addresses.has(item.pid) && { tailnet: addresses.get(item.pid) }),
-        })),
-      ...[...stopped(host).values()]
-        .filter((item) => ![...running(host).values()].some((run) => run.url === item.url))
-        .map((item) => ({ ...item, running: false })),
-    ]
-  }),
+  list: implementAction(ListAction, async (_args, { host }) => [
+    ...(await listedPreviews(host)),
+    ...[...stopped(host).values()]
+      .filter((item) => ![...running(host).values()].some((run) => run.url === item.url))
+      .map((item) => ({ ...item, running: false })),
+  ]),
 }
 
 async function previewGit(project: string, home: string) {
@@ -395,6 +425,7 @@ export default function instanceExtension(
     | 'projectSettings'
     | 'extensions'
     | 'metadata'
+    | 'system'
   >,
 ) {
   host.want(TailscaleApi)
@@ -470,18 +501,28 @@ export default function instanceExtension(
       const userHome = join(home, 'user')
       const reusedHomeAlreadyHasPrivateConfig = existsSync(userHome)
       if (!reusedHomeAlreadyHasPrivateConfig) await seedUserHome(host.userHome, userHome)
-      else if (
-        (await lstat(join(userHome, '.ultimate/extensions')).catch(meansNone))?.isSymbolicLink()
-      )
-        throw new Error(
-          `${home} links the live user extensions (seeded by an older Ultimate); start on a fresh home`,
-        )
+      else
+        for (const linked of ['.ultimate/extensions', '.pi'])
+          if ((await lstat(join(userHome, linked)).catch(meansNone))?.isSymbolicLink())
+            throw new Error(
+              `${home} links the live ${linked} (seeded by an older Ultimate); start on a fresh home`,
+            )
       await linkHome(host.userHome, userHome)
+      const local = new URL(host.system().process.url)
+      const app = new URL(local)
+      app.hostname = 'ultimate.localhost'
+      const published = host.want(TailscaleApi)?.status().url
+      const parentOrigins = [
+        local.origin,
+        app.origin,
+        ...(published ? [new URL(published).origin] : []),
+      ]
       const env = previewEnv(process.env, {
         home,
         project,
         userHome,
         ownerPid: process.pid,
+        parentOrigins,
         model:
           args.model === undefined ? await previewModelSetting(host) : (args.model ?? undefined),
         git: await previewGit(project, home),
@@ -605,6 +646,20 @@ export default function instanceExtension(
     return { cwd, project, conversationId }
   }
 
+  host.implement(InstanceApi, {
+    running: async () =>
+      (await listedPreviews(host)).flatMap((preview) =>
+        preview.running
+          ? [
+              {
+                url: preview.url,
+                ...(preview.tailnet ? { tailnet: preview.tailnet } : {}),
+                conversationId: preview.conversationId,
+              },
+            ]
+          : [],
+      ),
+  })
   host.implement(Previews, {
     stop: async (concludedConversationIds) => {
       const concluded = new Set(concludedConversationIds)

@@ -275,7 +275,7 @@ it('records a failed model call by classification only, never the provider messa
   collection.setProvider(faux.provider)
   const models = guardToolArguments(collection, {
     begin: trace.begin,
-    conversationOf: () => 7 as ConversationId,
+    conversationOf: (sessionId) => (sessionId === 's' ? (7 as ConversationId) : undefined),
   })
   // Provider messages can echo the request: a prompt or a key must not reach the row.
   const errorMessage =
@@ -295,6 +295,11 @@ it('records a failed model call by classification only, never the provider messa
   expect(classify('error', 'socket hang up: ECONNRESET at status: 503')).toBe(
     'error 503 ECONNRESET',
   )
+  // An overnight proxy outage left these as a bare `error` in the trace.
+  expect(classify('error', 'Model stream stalled: my-proxy sent nothing for 300 s')).toBe(
+    'error stalled',
+  )
+  expect(classify('error', 'Request timed out.')).toBe('error timeout')
 
   // A direct completeSimple call (health's pings) is one model row as well.
   faux.setResponses([fauxAssistantMessage('pong')])
@@ -307,6 +312,12 @@ it('records a failed model call by classification only, never the provider messa
     name: 'faux/faux-1',
     ok: true,
   })
+
+  // A side call carries a session id of its own; it is still the extension's call, not the conversation's turn.
+  faux.setResponses([fauxAssistantMessage('summary')])
+  await models.streamSimple(model, { messages: [] }, { sessionId: 's:side' }).result()
+  await until(() => trace.reader.query().length === 3)
+  expect(trace.reader.query()[2]).toMatchObject({ kind: 'model', caller: 'extension' })
   trace.close()
 })
 

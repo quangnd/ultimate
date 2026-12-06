@@ -43,8 +43,8 @@ import type { JsonValue } from '@earendil-works/chord/json'
 import { diffRevisions } from '@earendil-works/chord/delta'
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai'
 import { Metadata } from './metadata.ts'
-import { EVENT_LOG_LABEL, emit, uiChange } from './events.ts'
-import { ChangedEvent, UserInputEvent } from '../shared/events.ts'
+import { EVENT_LOG_LABEL, emit, recordNotice, uiChange } from './events.ts'
+import { ChangedEvent, UserInputEvent, writerOf } from '../shared/events.ts'
 import type { Device } from '../shared/events.ts'
 import { admit, deviceOf, sourceOf, writerDevice } from './request-security.ts'
 import type { Access } from './request-security.ts'
@@ -418,7 +418,11 @@ export async function createApi(
     refreshing = refreshing
       .then(() => refreshConversations(ids))
       .catch(() =>
-        events.emit('notice', { level: 'error', message: 'Could not refresh conversation list' }),
+        recordNotice(() => harness, {
+          extension: 'core',
+          level: 'error',
+          message: 'Could not refresh conversation list',
+        }),
       )
   })
   async function stream(request: IncomingMessage, response: ServerResponse) {
@@ -943,14 +947,23 @@ export async function createApi(
                   ]
                 : expanded
               const device = writerDevice(request.headers)
+              const person = sourceOf(request.headers).source === 'person'
               const submission = await conversation.submit(
                 {
                   type: 'input',
                   content,
                   whenBusy: data.whenBusy,
                   // Pi upstream: @earendil-works/pi-durable@1.7.0 — patched to let a `pi.user` input entry carry data.
-                  ...(device.login
-                    ? { entry: { kind: 'pi.user', data: { login: device.login } } }
+                  ...(person
+                    ? {
+                        entry: {
+                          kind: 'pi.user',
+                          data: {
+                            ...writerOf(device),
+                            ...(expanded === data.text ? {} : { typed: data.text }),
+                          },
+                        },
+                      }
                     : {}),
                 },
                 context,

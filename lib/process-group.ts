@@ -66,7 +66,8 @@ function darwinEnded(pid: number, originalPermissionFailure: unknown) {
       if (!row) return false
       if (Number(row[1]) !== pid) continue
       found = true
-      if (!row[2].startsWith('Z')) return false
+      const zombieOrExiting = row[2].startsWith('Z') || row[2].includes('E')
+      if (!zombieOrExiting) return false
     }
     if (found) return true
     try {
@@ -264,9 +265,10 @@ export async function runGroup(
     signal?: AbortSignal
     grace?: number
     onOutput: (text: string) => void
+    onStderr?: (text: string) => void
   },
 ) {
-  const { signal, grace, onOutput, ...spawnOptions } = options
+  const { signal, grace, onOutput, onStderr = onOutput, ...spawnOptions } = options
   await mkdir(dirname(options.pidFile), { recursive: true })
   signal?.throwIfAborted()
   const group = spawnGroup(program, args, { ...spawnOptions, grace })
@@ -277,10 +279,8 @@ export async function runGroup(
       resolve(code ?? (name ? 128 + (osConstants.signals[name] ?? 0) : 1)),
     )
   })
-  for (const stream of [child.stdout, child.stderr]) {
-    stream.setEncoding('utf8')
-    stream.on('data', onOutput)
-  }
+  child.stdout.setEncoding('utf8').on('data', onOutput)
+  child.stderr.setEncoding('utf8').on('data', onStderr)
   const stop = () =>
     child.pid === undefined
       ? Promise.resolve()

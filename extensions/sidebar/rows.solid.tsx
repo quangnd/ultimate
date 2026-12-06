@@ -11,7 +11,7 @@ import {
   Pause,
   Pencil,
 } from '@lucide/solid'
-import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, onSettled, Show } from 'solid-js'
 import { Button } from '@/components/ui/button.solid.tsx'
 import {
   DropdownMenu,
@@ -23,6 +23,7 @@ import { Form } from '@/components/ui/form.solid.tsx'
 import { Input } from '@/components/ui/input.solid.tsx'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip.solid.tsx'
 import { api, cn, errorMessage, formatAgo, notify, Provided, useProvided } from '@/sdk/solid'
+import type { Underway } from '../../lib/underway.shared.ts'
 import { RenameAction } from '../conversations/refs.ts'
 import {
   ConversationEpic,
@@ -35,7 +36,6 @@ import { conversationState } from '../messages/ui.solid.tsx'
 import type { ConversationState } from '../messages/ui.solid.tsx'
 import { RunName } from '../subagents/ui.solid.tsx'
 import { Review } from '../workspaces/ui.solid.tsx'
-import { parseConversationId } from '../../lib/ids.shared.ts'
 import { compactConversation, shell, useData } from './state.solid.tsx'
 import type { SidebarConversation } from './state.solid.tsx'
 import { RowEnd } from './points.web.ts'
@@ -62,10 +62,14 @@ const settled = {
 const settledState = (state: ConversationState) =>
   settled[state as keyof typeof settled] as (typeof settled)[keyof typeof settled] | undefined
 
-type Working = 'self' | 'subagents'
+export const workingLabels: Record<Underway, string> = {
+  self: 'Working',
+  below: 'Subagents working',
+  background: 'Background running',
+}
 function Mark(props: {
   id: ConversationId
-  working?: Working
+  working?: Underway
   unseen?: boolean
   state: ConversationState
   wait?: string
@@ -74,9 +78,7 @@ function Mark(props: {
   const known = () => (props.working ? undefined : settledState(props.state))
   const label = () =>
     props.working
-      ? props.working === 'self'
-        ? 'Working'
-        : 'Subagents working'
+      ? workingLabels[props.working]
       : ((props.state === 'awaiting' ? props.wait : undefined) ?? known()?.label ?? 'New answer')
   const glyph = () => (
     <Show
@@ -217,20 +219,9 @@ export function Row(props: {
   const facts = createMemo(() => data.facts(id()))
   const state = createMemo(() => conversationState(facts(), data.log(), data.timers()))
   const wait = () => (state() === 'awaiting' ? data.labelOf(facts()) : undefined)
-  const working = () =>
-    state() === 'waits'
-      ? undefined
-      : (data.working().get(id()) ?? (state() === 'working' ? 'self' : undefined))
-  const phase = useProvided(ConversationPhase, () => (working() ? id() : undefined))
-  const unseen = () => {
-    const seen = data.seen()[id()]
-    return (
-      seen !== undefined &&
-      (props.conversation.answerAt ?? 0) > seen &&
-      id() !== data.shownId() &&
-      !working()
-    )
-  }
+  const working = () => (state() === 'working' ? data.underway(id()) : undefined)
+  const phase = useProvided(ConversationPhase, () => (working() === 'self' ? id() : undefined))
+  const unseen = () => data.unseen(props.conversation) && !working()
   const activity = () => data.row(id())?.activity
   const feature = () => data.row(id())?.feature
   const hasActivity = () => !!(phase() || activity())
@@ -465,51 +456,6 @@ function ActionsMenu(props: MenuProps & { review?: () => void }) {
   )
 }
 
-export function WaitLines(props: {
-  waits: readonly { id: number; title?: string; feature?: string }[]
-}) {
-  const [all, setAll] = createSignal(false)
-  const hidden = () => props.waits.length - 3
-  return (
-    <div data-ui="wait-lines">
-      <For
-        each={all() || hidden() <= 1 ? props.waits : props.waits.slice(0, 3)}
-        keyed={(wait) => wait.id}
-      >
-        {(wait) => (
-          <Button
-            aria-label={`Open waiting branch #${wait().id}`}
-            class="mx-2 flex h-6 w-[calc(100%-1rem)] min-w-0 items-center justify-start gap-1.5 rounded-md pr-2 pl-5 text-left font-mono text-[10.5px] font-normal outline-none hover:bg-sidebar-accent/50 focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
-            data-wait-line={wait().id}
-            onClick={() => shell.switchConversation(parseConversationId(wait().id))}
-            size={null}
-            title={[`#${wait().id}`, wait().feature, wait().title].filter(Boolean).join(' · ')}
-            variant={null}
-          >
-            <span class="w-2 shrink-0 text-muted-foreground/40">└</span>
-            <span class="shrink-0 text-brand">#{wait().id}</span>
-            <Show when={wait().feature}>
-              {(tag) => <FeatureTag class="max-w-[45%] shrink-0" feature={tag()} />}
-            </Show>
-            <span class="min-w-0 flex-1 truncate text-muted-foreground">{wait().title ?? ''}</span>
-          </Button>
-        )}
-      </For>
-      <Show when={!all() && hidden() > 1}>
-        <Button
-          aria-label={`Show ${hidden()} more branches @ultimate waits on`}
-          class="mx-2 flex h-6 w-[calc(100%-1rem)] items-center justify-start gap-1.5 rounded-md pl-5 font-mono text-[10.5px] font-normal text-muted-foreground outline-none hover:bg-sidebar-accent/50 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
-          onClick={() => setAll(true)}
-          size={null}
-          variant={null}
-        >
-          <span class="w-2 shrink-0 text-muted-foreground/40">└</span>+{hidden()} more
-        </Button>
-      </Show>
-    </div>
-  )
-}
-
 export function EpicLine(props: { id: ConversationId; working: boolean }) {
   const epic = useProvided(ConversationEpic, () => props.id)
   const done = () => epic()?.status === 'done'
@@ -584,7 +530,7 @@ export function ChildRow(props: {
         id: props.id,
         kind: 'subagent',
         runState: data.row(props.id)?.runState,
-        busy: conversation().busy,
+        busy: data.underway(props.id) !== undefined,
         parked: data.parked(props.id),
       },
       data.log(),
@@ -649,7 +595,12 @@ export function ChildRow(props: {
             )}
           </Show>
         </Show>
-        <Mark id={props.id} inert state={state()} working={working() ? 'self' : undefined} />
+        <Mark
+          id={props.id}
+          inert
+          state={state()}
+          working={working() ? data.underway(props.id) : undefined}
+        />
         <span class="pointer-events-auto contents">
           <Provided
             point={ConversationTaskChip}

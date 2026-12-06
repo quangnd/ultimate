@@ -34,7 +34,6 @@ import {
   conversationState,
   conversationWait,
   emptyMessages,
-  useRemoteProgress,
   useUnderway,
   waitLabel,
   WaitTimers,
@@ -68,20 +67,6 @@ function useStates() {
   const primary = () => standing()?.ultimate
   const timers = useProvided(WaitTimers, () => null)
   const underway = useUnderway()
-  const primaryWait = createMemo(() => {
-    const id = primary()
-    if (id !== undefined)
-      return conversationWait(
-        { id, kind: 'primary', runState: overview()[id]?.runState, busy: underway(id) },
-        log(),
-        timers(),
-      )
-    return undefined
-  })
-  const remote = useRemoteProgress(() => {
-    const wait = primaryWait()
-    return wait?.on === 'remote' ? wait.project : undefined
-  })
   return (lane: Lane) => {
     const id = lane.conversation
     const own = summaries().get(id)
@@ -94,7 +79,7 @@ function useStates() {
             ? ('subagent' as const)
             : ('other' as const),
       runState: overview()[id]?.runState,
-      busy: own?.ownerTaskId !== undefined ? own.busy : underway(id),
+      busy: underway(id) !== undefined,
       parked: parked()?.has(id) ?? false,
     }
     return {
@@ -103,12 +88,7 @@ function useStates() {
         conversationState(facts, log(), timers()),
         overview()[id] !== undefined,
       ),
-      label: waitLabel(
-        conversationWait(facts, log(), timers()),
-        primary(),
-        primaryWait(),
-        remote(),
-      ),
+      label: waitLabel(conversationWait(facts, log(), timers())),
     }
   }
 }
@@ -156,11 +136,15 @@ function SystemHeading(props: { tabs: { id: string; title: string }[] }) {
 export function System() {
   const [tab, setTab] = useUiState<string>(SYSTEM_TAB_KEY, 'agents')
   const provided = useAllProvidedEntries(SystemTab, () => null)
-  const tabs = createMemo(() =>
-    provided().flatMap(({ value, extension, version }) =>
+  const tabs = createMemo(() => {
+    const all = provided().flatMap(({ value, extension, version }) =>
       value ? [{ ...value, extension, version }] : [],
-    ),
-  )
+    )
+    const replaced = (item: (typeof all)[number]) =>
+      item.extension === 'system' &&
+      all.some((other) => other.id === item.id && other.extension !== 'system')
+    return all.filter((item) => !replaced(item))
+  })
   const open = createMemo(() => tabs().find((item) => item.id === tab()))
   const panelClass = 'flex min-h-0 flex-1 flex-col overflow-hidden'
   return (
@@ -210,9 +194,7 @@ function Lanes() {
   const list = () => lanes()?.data?.lanes ?? noLanes
   const states = createMemo(() => new Map(list().map((lane) => [lane.conversation, stateOf(lane)])))
   const running = () =>
-    list().filter(
-      (lane) => lane.runs.length && states().get(lane.conversation)?.state === 'running',
-    ).length
+    list().filter((lane) => states().get(lane.conversation)?.state === 'running').length
   const waits = () => [...states().values()].some((entry) => entry.state === 'waits')
   return (
     <main class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">

@@ -27,8 +27,9 @@ import type { Group, GroupProcess } from '../../lib/process-group.ts'
 import { readSecret, validateName } from '../../lib/secrets.ts'
 import { notOnWindows } from '../../lib/platform.ts'
 import { Standing, SubagentsApi } from '../subagents/api.ts'
+import { ConversationsApi } from '../conversations/api.ts'
 import { MessagesApi } from '../messages/api.ts'
-import { WorkspacesApi } from '../workspaces/api.ts'
+import { Branches, WorkspacesApi } from '../workspaces/api.ts'
 import { Done, Escalated, Exited, Started } from './refs.ts'
 import { describeSchedule } from './schedule.ts'
 import type { Automations as Ledger } from './server.ts'
@@ -38,7 +39,9 @@ import {
   fireText,
   isId,
   isSlug,
+  RUN_PROFILE,
   STANDING,
+  THINKING,
   trimLog,
   WatcherLabel,
 } from './types.shared.ts'
@@ -47,6 +50,7 @@ import type {
   Automation,
   AutomationListItem,
   Effect,
+  RunProfile,
   Subscriber,
 } from './types.shared.ts'
 
@@ -78,10 +82,24 @@ const exists = (path: string) =>
     () => true,
     () => false,
   )
+const filled = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
+const profileOf = (from: RunProfile): RunProfile =>
+  Object.fromEntries(RUN_PROFILE.flatMap((key) => (from[key] ? [[key, from[key]]] : [])))
+const hasProfile = (m: Manifest) => Object.keys(profileOf(m)).length > 0
+const profileFor = (sub: Automation, m: Manifest) =>
+  hasProfile(m) || sub.script!.profileFromManifest ? profileOf(m) : profileOf(sub)
 function manifest(value: unknown): Manifest | undefined {
   if (!value || typeof value !== 'object') return undefined
-  const { name, ask, once, secrets, to } = value as Record<string, unknown>
+  const { name, ask, once, secrets, to, prompt, agent, model, thinking } = value as Record<
+    string,
+    unknown
+  >
   if (typeof ask !== 'string' || !ask.trim()) return undefined
+  if ([prompt, agent].some((field) => field !== undefined && !filled(field))) return undefined
+  const { provider, modelId } = (model ?? {}) as Record<string, unknown>
+  if (model !== undefined && !(filled(provider) && filled(modelId))) return undefined
+  if (thinking !== undefined && !THINKING.includes(thinking as (typeof THINKING)[number]))
+    return undefined
   if (name !== undefined && (typeof name !== 'string' || !name.trim())) return undefined
   if (once !== undefined && typeof once !== 'boolean') return undefined
   if (to !== undefined && (typeof to !== 'string' || !STANDING.test(to))) return undefined
@@ -90,17 +108,24 @@ function manifest(value: unknown): Manifest | undefined {
     (!Array.isArray(secrets) || secrets.some((s) => typeof s !== 'string'))
   )
     return undefined
+  const wakes = to ?? (prompt === undefined ? '@ultimate' : undefined)
   return {
     name: name?.trim() ?? ask.trim().slice(0, 80),
     ask: ask.trim(),
     once: once ?? true,
     ...(secrets?.length ? { secrets: secrets as string[] } : {}),
-    to: to ?? '@ultimate',
+    ...(wakes ? { to: wakes } : {}),
+    ...profileOf({
+      prompt: (prompt as string | undefined)?.trim(),
+      agent: (agent as string | undefined)?.trim(),
+      ...(model ? { model: { provider: provider as string, modelId: modelId as string } } : {}),
+      thinking: thinking as RunProfile['thinking'],
+    }),
   }
 }
 const committedManifest = ({ to, ...rest }: Manifest) => ({
   ...rest,
-  ...(to === '@ultimate' ? {} : { to }),
+  ...(to === undefined || (to === '@ultimate' && !rest.prompt) ? {} : { to }),
 })
 type Delivery = {
   sub: Automation
@@ -136,6 +161,17 @@ type Run = {
   error?: string
   finished?: boolean
   stopped?: 'pause' | 'restart' | 'shutdown'
+}
+
+export async function concludeWatcher(
+  host: ExtensionHost,
+  tx: Tx,
+  watcher: ConversationId,
+  by: ConversationId | 'user',
+) {
+  const conversations = host.need(ConversationsApi)
+  if (!(await conversations.concludedIn(tx)).has(watcher))
+    await conversations.concludeIn(tx, [watcher], by)
 }
 
 export function supervisor(
@@ -200,6 +236,8 @@ export function supervisor(
         sub.script!.once,
         sub.script!.secrets,
         sub.script!.to,
+        profileOf(sub),
+        !!sub.script!.profileFromManifest,
       ])
     const differs = (subs: Record<string, Automation>) =>
       [...found].some(([id, m]) => {
@@ -207,7 +245,16 @@ export function supervisor(
         return (
           !sub ||
           (sub.scope === 'project' &&
-            fields(sub) !== JSON.stringify([m.name, m.ask, m.once, m.secrets, m.to]))
+            fields(sub) !==
+              JSON.stringify([
+                m.name,
+                m.ask,
+                m.once,
+                m.secrets,
+                m.to,
+                profileFor(sub, m),
+                hasProfile(m) || !!sub.script!.profileFromManifest,
+              ]))
         )
       }) || Object.values(subs).some(gone)
     const current =
@@ -232,11 +279,13 @@ export function supervisor(
               ask: m.ask,
               once: m.once,
               ...(m.secrets ? { secrets: m.secrets } : {}),
-              to: m.to,
+              ...(m.to ? { to: m.to } : {}),
+              ...(hasProfile(m) ? { profileFromManifest: true } : {}),
               conversationId: await agentConversation(tx, prepared, id, m.name),
               state: 'stopped',
             },
-            subscribers: [m.to],
+            ...profileOf(m),
+            subscribers: m.to ? [m.to] : [],
             runs: [],
             createdAt: now,
             updatedAt: now,
@@ -244,14 +293,22 @@ export function supervisor(
           }
         else if (sub?.scope === 'project') {
           const before = sub.script!.to
-          sub.subscribers = [...new Set([...sub.subscribers.filter((s) => s !== before), m.to])]
+          if (m.to !== before || (!m.prompt && !sub.subscribers.length))
+            sub.subscribers = [
+              ...new Set([...sub.subscribers.filter((s) => s !== before), ...(m.to ? [m.to] : [])]),
+            ]
           delete sub.script!.secrets
+          delete sub.script!.to
+          const profile = profileFor(sub, m)
+          for (const key of RUN_PROFILE) delete sub[key]
           sub.name = m.name
+          Object.assign(sub, profile)
           Object.assign(sub.script!, {
             ask: m.ask,
             once: m.once,
-            to: m.to,
+            ...(m.to ? { to: m.to } : {}),
             ...(m.secrets ? { secrets: m.secrets } : {}),
+            ...(hasProfile(m) ? { profileFromManifest: true } : {}),
           })
           sub.updatedAt = now
         }
@@ -260,7 +317,6 @@ export function supervisor(
         if (!gone(sub)) continue
         const publishedSinceScan = trust && (await exists(join(projectDir(sub.id), MANIFEST)))
         if (publishedSinceScan) continue
-        await drop(tx, sub, 'was deleted')
         delete state.automations[sub.id]
         stops.push({
           id: sub.id,
@@ -334,12 +390,11 @@ export function supervisor(
     phases: {
       reset: async (task, runtime, ctx) => {
         const { sub, reset } = task.input
-        await apply({ id: sub.id, action: 'pause', ...reset! })
+        await apply({ id: sub.id, action: 'reset', ...reset! })
         if (reset!.stopWatcher)
           await (
             await runtime.conversation(sub.script!.conversationId, ctx)
           )?.abort(ctx, { background: true })
-        await rm(join(folder(sub.id), 'state'), { recursive: true, force: true })
         await runtime.commit(() => ({ status: 'running', checkpoint: { phase: 'deliver' } }), ctx)
       },
       deliver: async (task, runtime, ctx) => {
@@ -391,9 +446,16 @@ export function supervisor(
           const requestId = `automations:${sub.id}:${event}:${target}`
           const conversation = await runtime.conversation(id, ctx)
           if (!conversation) throw new Error(`Automation ${sub.id}: conversation #${id} is missing`)
+          const starter =
+            kind === 'fired' || kind === 'finished'
+              ? await host.want(Branches)?.starter(id, ctx)
+              : undefined
           const input: InputSubmissionDraft = {
             type: 'input',
-            content,
+            content:
+              starter === undefined
+                ? content
+                : `${content}\nYour final answer reaches #${starter}. When nothing needs its attention, end your turn with no text: an empty answer sends nothing.`,
             whenBusy: 'followUp',
             requestId,
             entry: {
@@ -402,17 +464,10 @@ export function supervisor(
                 id: sub.id,
                 name: sub.name,
                 text,
-                ...((kind === 'fired' || kind === 'finished') && sub.branches?.by === id
-                  ? { branches: sub.branches.ids }
-                  : {}),
               },
             },
           }
-          if (kind === 'fired' || kind === 'finished')
-            await host
-              .harness()
-              .commit((tx) => host.need(MessagesApi).submitFire(tx, conversation, input, sub), ctx)
-          else await conversation.submit(input, ctx)
+          await conversation.submit(input, ctx)
         }
         await runtime.commit(() => terminal, ctx)
       },
@@ -467,14 +522,11 @@ export function supervisor(
   function retryCleanup(run: Run) {
     delete run.cleanup
   }
-  const drop = (tx: Tx, sub: Automation, why: string) =>
-    host.need(MessagesApi).dropped(tx, sub.id, `Automation ${sub.id} "${sub.name}",`, why)
   async function escalate(tx: Tx, sub: Automation, reason: string) {
     sub.enabled = false
     sub.script!.state = 'failed'
     sub.script!.error = reason
     sub.updatedAt = Date.now()
-    await drop(tx, sub, `failed (${reason})`)
     const event = await host.emit(tx, Escalated, { id: sub.id, reason })
     await deliver(tx, sub, event.id, 'escalated', reason)
   }
@@ -504,10 +556,11 @@ export function supervisor(
         !sub.script!.once && !stopped && !done && said !== undefined && code === 0
       const now = Date.now()
       const failed = !cleanRecurringExit && !stopped && !done
+      if (cleanRecurringExit || done)
+        await concludeWatcher(host, tx, sub.script!.conversationId, sub.script!.conversationId)
       if (cleanRecurringExit) {
         sub.script!.state = 'stopped'
         sub.enabled = false
-        await drop(tx, sub, 'stopped')
       } else if (failed) {
         sub.script!.state = 'investigating'
         const ranLongEnoughToResetFailures =
@@ -717,7 +770,11 @@ export function supervisor(
         await finish(value.id, undefined, null, undefined, String(error))
         throw error
       }
-    } else await stopProcess(value.id, value.previousPid)
+    } else {
+      await stopProcess(value.id, value.previousPid)
+      if (value.action === 'reset')
+        await rm(join(folder(value.id), 'state'), { recursive: true, force: true })
+    }
   }
   async function apply(value?: Effect) {
     if (!value) return
@@ -808,7 +865,6 @@ export function supervisor(
     status,
     apply,
     escalate,
-    drop,
     watcherYielded,
     open,
     close,
@@ -820,6 +876,7 @@ export function supervisor(
     projectDir,
     manifest,
     committedManifest,
+    profileOf,
     snapshot,
     validId,
     agentConversation,

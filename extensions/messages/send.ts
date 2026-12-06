@@ -5,15 +5,15 @@ import type { ExtensionHost } from '../../server/extensions.ts'
 import { Standing } from '../subagents/api.ts'
 import { AskedCalls, Messages, MessageSent } from './api.ts'
 import type { Message, Question } from './api.ts'
-import type { Judged, Via } from './refs.ts'
+import type { Via } from './refs.ts'
 import { checkQuestions, gist, openQuestion } from './questions.ts'
-import { isOwed } from '../../lib/message-state.shared.ts'
-import { UserInputEvent } from '../../shared/events.ts'
+import { answerable, isOwed, replacedBy } from '../../lib/message-state.shared.ts'
+import { UserInputEvent, writerOf } from '../../shared/events.ts'
 import type { Device } from '../../shared/events.ts'
-import { resolveImages } from './images.ts'
-import type { ImagesRef } from './images.ts'
+import { resolveImages } from '../../lib/images.ts'
+import type { ImagesRef } from '../../lib/images.ts'
 import { append } from './log.ts'
-import { parentOf, resolveRecipient, senderName, serve, starterOf } from './addresses.ts'
+import { parentOf, resolveRecipient, senderName, starterOf } from './addresses.ts'
 import { delivery } from './delivery.ts'
 import { checkpointEvery } from '../../shared/checkpoint.ts'
 
@@ -75,11 +75,7 @@ export async function send(
     via?: Via
     report?: boolean
     routed?: EntryId
-    echo?: boolean
-    judged?: Judged
     stillReports?: (tx: Tx) => Promise<boolean>
-    serveBranch?: true
-    besideAsk?: true
   } = {},
 ) {
   const { taskId, callId, requestId, answerId, device, via } = options
@@ -93,9 +89,6 @@ export async function send(
   }
   const standing = await host.harness().snapshot(Standing, ROOT_CONVERSATION_ID, ctx)
   const primaryId = standing?.ultimate
-
-  const primaryMessagesSteerByDefault = from !== 'user' && from === primaryId
-  const steer = input.steer ?? primaryMessagesSteerByDefault
 
   const parent = from === 'user' ? undefined : await parentOf(host, from, ctx)
   const starter = parent ?? (await starterOf(host, from, ctx))
@@ -112,6 +105,15 @@ export async function send(
       `Subagents report to the conversation that started them: message only #${parent}. Your final answer reaches it anyway.`,
     )
   const to = await resolveRecipient(host, input.to, from, ctx)
+  const toOwnSubagent =
+    from !== 'user' && typeof to === 'number' && (await parentOf(host, to, ctx)) === from
+  if (input.reply === true && from !== 'user' && to !== 'user')
+    throw new Error(
+      'message is one-way, so leave out reply: true: send your message and end your turn. A conversation you started answers with its report; any other agent answers, if it does, with a message of its own. A child that needs a decision puts the question in its final answer.',
+    )
+  const steer =
+    input.steer ??
+    (answerId !== undefined || (from !== 'user' && (from === primaryId || toOwnSubagent)))
   const fromLabel = via
     ? `user (settled for them by @ultimate, from what they said in its chat)`
     : await senderName(host, from, ctx)
@@ -133,12 +135,14 @@ export async function send(
     if (requestId !== undefined && requests?.ids[requestId] !== undefined)
       return requests.ids[requestId]
     if (callId !== undefined && receipt?.ids[callId] !== undefined) return receipt.ids[callId]
+    const stillTakes = (m: Message) => (input.dismiss ? openQuestion(m) : answerable(m))
+    let answersReplaced: number | undefined
     if (answerId !== undefined) {
       const original = (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages.find(
         (m) => m.id === answerId,
       )
-      if (!original || !openQuestion(original))
-        throw new Error('These questions are no longer open')
+      if (!original || !stillTakes(original)) throw new Error('These questions are no longer open')
+      answersReplaced = replacedBy(original)
     }
     let images: Message['images']
     if (input.images !== undefined) {
@@ -149,57 +153,17 @@ export async function send(
 
     if (from === 'user' && input.re !== undefined)
       for (const m of (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages)
-        if (openQuestion(m) && m.id === input.re) m.state = input.dismiss ? 'dismissed' : 'answered'
+        if (m.id === input.re && stillTakes(m)) m.state = input.dismiss ? 'dismissed' : 'answered'
     let re = input.re
-    if (from !== 'user' && input.reply !== false) {
-      const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
-
-      const readMessageOwedToRecipient = log.messages.find(
-        (m) => m.to === from && m.from === to && isOwed(m),
+    if (from !== 'user' && to === 'user') {
+      const owedToUser = (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages.find(
+        (m) => m.to === from && m.from === 'user' && isOwed(m),
       )
-
-      if (readMessageOwedToRecipient && to === 'user') {
-        readMessageOwedToRecipient.state = 'answered'
-        re = readMessageOwedToRecipient.id
-      } else if (readMessageOwedToRecipient) {
-        if (options.besideAsk)
-          throw new Error(
-            `An ask in this round answers ${toLabel}: it gets the ask's text, so leave this message out.`,
-          )
-        readMessageOwedToRecipient.state = 'answered'
-        const response = await append(tx, {
-          from,
-          to,
-          text: input.text,
-          reply: false,
-          re: readMessageOwedToRecipient.id,
-          state: 'sent',
-          ...(callId === undefined ? {} : { call: callId }),
-          ...(images ? { images } : {}),
-        })
-        await tx.createTask(
-          delivery(host),
-          {
-            message: readMessageOwedToRecipient,
-            steer: false,
-            note: false,
-            fromLabel: toLabel,
-            toLabel: fromLabel,
-            reply: { message: response, failed: false },
-          },
-          {
-            conversationId: ROOT_CONVERSATION_ID,
-            ownership: { kind: 'conversation' },
-            background: true,
-          },
-        )
-        if (receipt && callId !== undefined) receipt.ids[callId] = response.id
-        if (requests && requestId !== undefined) requests.ids[requestId] = response.id
-        return response.id
+      if (owedToUser) {
+        owedToUser.state = 'answered'
+        re = owedToUser.id
       }
     }
-    if (options.serveBranch && typeof from === 'number' && typeof to === 'number')
-      await serve(host, tx, from, { kind: 'branch', id: to })
     let { report, note } = options
     if (report && options.stillReports && !(await options.stillReports(tx))) {
       report = false
@@ -209,21 +173,30 @@ export async function send(
       from,
       to,
       text: input.text,
-      reply: input.reply ?? true,
+      reply: input.reply === true || ((from === 'user' || to === 'user') && input.reply !== false),
       state: to === 'user' ? 'delivered' : 'sent',
       ...(re === undefined ? {} : { re }),
       ...(callId === undefined ? {} : { call: callId }),
       ...(images ? { images } : {}),
       ...(questions ? { questions } : {}),
       ...(report ? { report: true as const } : {}),
-      ...(options.routed !== undefined ? { routed: options.routed } : {}),
-      ...(options.echo ? { echo: true as const } : {}),
-      ...(options.judged ? { judged: options.judged } : {}),
+      ...(options.routed === undefined ? {} : { routed: options.routed }),
       ...(via ? { via } : {}),
-      ...(from === 'user' && !via && device?.login ? { login: device.login } : {}),
+      ...(from === 'user' && !via && device ? writerOf(device) : {}),
     })
     if (to === 'user' && message.reply && typeof from === 'number' && callId !== undefined)
       (await tx.doc(AskedCalls, from)).calls.push(callId)
+    const askerKeepsOneCard =
+      to === 'user' &&
+      message.reply &&
+      typeof from === 'number' &&
+      !Object.values(standing ?? {}).includes(from)
+    if (askerKeepsOneCard)
+      for (const m of (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages)
+        if (m.from === from && m.id !== message.id && openQuestion(m)) {
+          m.state = 'dismissed'
+          m.closed = { replacedBy: message.id }
+        }
     if (watcherId !== undefined) {
       const asked = to === 'user' && message.reply && from !== watcherId && typeof from === 'number'
       const answered =
@@ -294,9 +267,10 @@ export async function send(
         {
           message,
           steer,
-          note: note ?? (starter === to && input.reply === false),
+          note: note ?? starter === to,
           fromLabel,
           toLabel,
+          ...(answersReplaced === undefined ? {} : { answersReplaced }),
         },
         {
           conversationId: ROOT_CONVERSATION_ID,

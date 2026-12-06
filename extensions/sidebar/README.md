@@ -61,8 +61,10 @@ Every row reads one state from messages' `conversationState`, the same the Syste
 model's opinion of a reply:
 
 - **paused**: a parked run (pause).
-- **working**, which counts queued input, busy subagents and a queued landing (`useUnderway`), so a working tree never
-  reads as waiting; the In flight list first shows `submitted` or `landing` while the lander has it.
+- **Working**: its own run, queued input or queued landing. **Subagents working**: a run or queued work in an owned
+  subagent at any depth. **Background running**: a background bash group, test or Antigravity run in this conversation
+  or any owned subagent, with no foreground work. A branch reads idle only when none of these are underway. The In
+  flight list first shows `submitted` or `landing` while the lander has it.
 - **waits on you**: an open question to the user (`preview awaits you` while a preview is up).
 - **waits on <target>** (brand colour): an open agent or remote request, or an enabled timer with its next fire time
   (messages' `WaitTimers` point). The primary is `@ultimate`, others `#N`; never a subagent.
@@ -71,7 +73,9 @@ model's opinion of a reply:
 - **idle**, or `preview up`.
 
 A row's mark pulses while it or any subagent works and is solid when an answer arrived since you last looked
-(`ext.conversations.seen`, the latest answer time seen; an unrecorded conversation counts as seen). A conversation
+(`ext.conversations.seen`, the latest answer time seen). An unrecorded branch counts as seen up to
+`ext.conversations.seenSince`, recorded once when seen tracking first loads, so a branch that answers without ever
+being opened still reads as unread; any other unrecorded conversation counts as seen. A conversation
 with owned children has an expandable Sub-agents group (`ext.conversations.expanded`) with each child's role, state
 and latest activity, or its plan task. A root shows none: it runs no turns.
 

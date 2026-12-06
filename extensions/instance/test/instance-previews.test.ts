@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { join, resolve as resolvePath } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import instance, {
   linkHome,
@@ -16,6 +16,8 @@ import instance, {
   seedUserHome,
   stopped,
 } from '../server.ts'
+import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
+import { prepareHarness } from '../../../server/harness.ts'
 import { saveDefinition } from '../../../lib/agents.ts'
 import { writeFamilies } from '../../../lib/families-settings.ts'
 import { writeJson } from '../../../lib/json-file.ts'
@@ -24,6 +26,7 @@ import type { PreviewsService } from '../../conversations/api.ts'
 
 const homes: string[] = []
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const home of homes.splice(0)) await rm(home, { recursive: true, force: true })
 })
 /** A host with its own resources over `home`, as a fresh process over the same home would be. */
@@ -78,6 +81,7 @@ it('isolates preview cloud environment and host identity', () => {
     ULTIMATE_PORT: '4747',
     ULTIMATE_NO_OPEN: '0',
     ULTIMATE_INSTANCE_OWNER: '111',
+    ULTIMATE_PREVIEW_PARENT_ORIGINS: '["http://127.0.0.1:1111"]',
     ULTIMATE_CLOUD_URL: 'wss://parent.example/sync',
     ULTIMATE_CLOUD_TOKEN: 'parent-token',
     ULTIMATE_CLOUD_MACHINE: 'parent-machine',
@@ -88,6 +92,7 @@ it('isolates preview cloud environment and host identity', () => {
     project: '/preview/project',
     userHome: '/preview/user',
     ownerPid: 222,
+    parentOrigins: ['http://127.0.0.1:4747', 'https://parent.example:4747'],
   })
   expect(child).not.toHaveProperty('ULTIMATE_CLOUD_URL')
   expect(child).not.toHaveProperty('ULTIMATE_CLOUD_TOKEN')
@@ -98,9 +103,11 @@ it('isolates preview cloud environment and host identity', () => {
     ULTIMATE_PROJECT: '/preview/project',
     HOME: '/preview/user',
     ULTIMATE_USER_HOME: '/preview/user',
+    PI_CODING_AGENT_DIR: '/preview/user/.pi/agent',
     ULTIMATE_PORT: '0',
     ULTIMATE_NO_OPEN: '1',
     ULTIMATE_INSTANCE_OWNER: '222',
+    ULTIMATE_PREVIEW_PARENT_ORIGINS: '["http://127.0.0.1:4747","https://parent.example:4747"]',
   })
   expect(parent).toEqual(before)
 })
@@ -140,14 +147,43 @@ it("keeps a preview's agent and family writes out of the user's linked config", 
   expect(await readFile(join(user, '.ultimate/tailscale.json'), 'utf8')).toContain('ports')
 })
 
+// Regression: a test server refreshed a provider catalog into the user's live models-store.json, kept in the Pi agent
+// folder that a preview shares for its logins.
+it("refreshes a preview's model catalogs into its own copy of the user's cache", async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ultimate-preview-catalog-'))
+  homes.push(root)
+  const [user, copy, pi] = ['user', 'preview', 'pi'].map((name) => join(root, name))
+  await mkdir(join(user, '.ultimate'), { recursive: true })
+  await mkdir(pi)
+  const live = `${JSON.stringify({ kept: { models: [], checkedAt: 1 } })}\n`
+  await writeFile(join(pi, 'models-store.json'), live)
+  vi.stubEnv('PI_CODING_AGENT_DIR', pi)
+
+  await seedUserHome(user, copy)
+  vi.stubEnv('ULTIMATE_USER_HOME', copy)
+  const { modelRuntime } = await prepareHarness({ ultimateRoot: root, home: join(root, 'home') })
+  modelRuntime.registerNativeProvider({
+    ...fauxProvider().provider,
+    id: 'catalog',
+    refreshModels: async (refresh) => {
+      await refresh.publish({ persist: { models: [], checkedAt: 2 } })
+    },
+  })
+  await modelRuntime.refresh({ providers: ['catalog'], allowNetwork: false })
+
+  expect(await readFile(join(pi, 'models-store.json'), 'utf8')).toBe(live)
+  expect(JSON.parse(await readFile(join(copy, '.ultimate/models-store.json'), 'utf8'))).toEqual({
+    kept: { models: [], checkedAt: 1 },
+    catalog: { models: [], checkedAt: 2 },
+  })
+})
+
 // Regression: a preview agent's bash `~` and write tool `~/…` reached the user's real ~/.ultimate/skills.
 it("keeps a preview's ~/.ultimate private while sharing the rest of the home", async () => {
   const root = await mkdtemp(join(tmpdir(), 'ultimate-preview-home-'))
   homes.push(root)
   const [user, copy] = ['user', 'preview'].map((name) => join(root, name))
   await mkdir(join(user, '.ultimate/skills'), { recursive: true })
-  await mkdir(join(user, '.pi/agent'), { recursive: true })
-  await writeFile(join(user, '.pi/agent/auth.json'), '{"login":true}')
 
   await seedUserHome(user, copy)
   await linkHome(user, copy)
@@ -158,7 +194,32 @@ it("keeps a preview's ~/.ultimate private while sharing the rest of the home", a
 
   expect(await readFile(join(copy, '.ultimate/skills/leak/SKILL.md'), 'utf8')).toBe('x')
   await expect(readFile(join(user, '.ultimate/skills/leak/SKILL.md'))).rejects.toThrow('ENOENT')
-  expect(await readFile(join(HOME!, '.pi/agent/auth.json'), 'utf8')).toBe('{"login":true}')
+})
+
+// Regression: a gateway test added a provider to a preview's ~/.pi/agent/models.json and edited the user's tracked file.
+it('gives a preview its own Pi models.json and settings.json while sharing logins', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ultimate-preview-pi-'))
+  homes.push(root)
+  const [user, copy] = ['user', 'preview'].map((name) => join(root, name))
+  const pi = join(user, '.pi/agent')
+  await mkdir(join(user, '.ultimate'), { recursive: true })
+  await mkdir(pi, { recursive: true })
+  await writeFile(join(pi, 'models.json'), '{"providers":{}}')
+  await writeFile(join(pi, 'settings.json'), '{}')
+  await writeFile(join(pi, 'auth.json'), '{"login":true}')
+  vi.stubEnv('PI_CODING_AGENT_DIR', pi)
+
+  await seedUserHome(user, copy)
+  await linkHome(user, copy)
+  const env = previewEnv({}, { home: root, project: root, userHome: copy, ownerPid: 1 })
+  await writeFile(join(env.HOME!, '.pi/agent/models.json'), '{"providers":{"gateway":{}}}')
+  await writeFile(join(env.HOME!, '.pi/agent/settings.json'), '{"x":1}')
+  await writeFile(join(env.HOME!, '.pi/agent/auth.json'), '{"login":"refreshed"}')
+
+  expect(await readFile(join(pi, 'models.json'), 'utf8')).toBe('{"providers":{}}')
+  expect(await readFile(join(pi, 'settings.json'), 'utf8')).toBe('{}')
+  expect(await readFile(join(pi, 'auth.json'), 'utf8')).toBe('{"login":"refreshed"}')
+  expect(env.PI_CODING_AGENT_DIR).toBe(join(env.HOME!, '.pi/agent'))
 })
 
 // Regression: skills linked into a read-only store were copied read-only, and the preview's cleanup failed on them.
@@ -195,6 +256,30 @@ it("gives a preview a private copy of the user's linked extensions", async () =>
 
   expect(await readFile(join(dotfiles, 'shell/server.ts'), 'utf8')).toBe('live')
   expect(await readFile(join(copy, '.ultimate/extensions/shell/server.ts'), 'utf8')).toBe('edited')
+})
+
+// Regression: a linked machine extension's node_modules and .git were dereferenced into the preview
+// staging directory in the tmpdir: 4.6 GB there on one machine, and ENOSPC.
+it("leaves a linked extension's node_modules and git history out of the preview copy", async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ultimate-preview-vendored-'))
+  homes.push(root)
+  const [checkout, user, copy] = ['checkout', 'user', 'preview'].map((name) => join(root, name))
+  await mkdir(join(checkout, 'shell/node_modules/pkg'), { recursive: true })
+  await mkdir(join(checkout, 'shell/.git'), { recursive: true })
+  await writeFile(join(checkout, 'shell/server.ts'), 'live')
+  await writeFile(join(checkout, 'shell/node_modules/pkg/index.js'), 'pkg')
+  await writeFile(join(checkout, 'shell/.git/HEAD'), 'ref: refs/heads/main')
+  await mkdir(join(user, '.ultimate/extensions'), { recursive: true })
+  await symlink(join(checkout, 'shell'), join(user, '.ultimate/extensions/shell'))
+
+  await seedUserHome(user, copy)
+
+  const copied = join(copy, '.ultimate/extensions/shell')
+  expect(await readFile(join(copied, 'server.ts'), 'utf8')).toBe('live')
+  expect(existsSync(join(copied, 'node_modules'))).toBe(false)
+  expect(existsSync(join(copied, '.git'))).toBe(false)
+  expect(await readFile(join(checkout, 'shell/node_modules/pkg/index.js'), 'utf8')).toBe('pkg')
+  expect(await readFile(join(checkout, 'shell/.git/HEAD'), 'utf8')).toBe('ref: refs/heads/main')
 })
 
 // Regression: `home: "~/…"` was resolved against the server's cwd and created a literal `~` in the clone.

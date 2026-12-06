@@ -23,6 +23,7 @@ import type { ServerOptions } from '../server/main.ts'
 import type { ConversationSummary, ServerEvents, SystemInfo } from '../shared/protocol.ts'
 import { coreTier } from '../shared/extension-api.ts'
 import type { Api } from '../shared/extension-api.ts'
+import { NoticeEvent } from '../shared/events.ts'
 import type { EventData, EventToken } from '../shared/events.ts'
 import { EventFeed, EventLog, eventLog } from '../server/events.ts'
 import { copySource } from './source-copy.ts'
@@ -192,6 +193,14 @@ export function eventHost(harness: () => Harness, name: string) {
   }
 }
 
+/** The notices recorded in a running server's event log, newest first: what the Activity panel shows. */
+export async function notices(server: { harness: Harness }) {
+  const recent = await eventHost(() => server.harness, 'test').eventLog.recent({
+    events: [NoticeEvent],
+  })
+  return recent.map((event) => event.data)
+}
+
 export function cleanEnv(extra: NodeJS.ProcessEnv = {}) {
   return {
     ...Object.fromEntries(
@@ -329,7 +338,12 @@ export async function fauxServer(options: FixtureOptions) {
 export async function prebuiltServer(
   options: Omit<FixtureOptions, 'ultimateRoot' | 'projectRoot'>,
 ) {
-  const { root, web, bundle } = inject('prebuiltWeb')
+  const prebuilt = inject('prebuiltWeb')
+  if (!prebuilt)
+    throw new Error(
+      'No prebuilt web UI: test/e2e/prebuilt-web.ts builds it only when a test file of the run calls prebuiltServer',
+    )
+  const { root, web, bundle } = prebuilt
   const folder = join(options.home, 'web')
   await mkdir(folder, { recursive: true })
   await cp(join(web, 'manifest.json'), join(folder, 'manifest.json'))

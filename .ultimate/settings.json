@@ -1,4 +1,5 @@
 {
+  "extensions": { "enable": ["showme"] },
   "modelFamilies": {
     "families": {
       "lead": { "model": "claude-code/claude-opus-5-5", "thinking": "high", "color": "orange" },
@@ -18,6 +19,9 @@
     "worktree": {
       "setup": ["pnpm install --frozen-lockfile --prefer-offline"]
     }
+  },
+  "tester": {
+    "select": "node scripts/test.ts affected --list --json"
   },
   "lander": {
     "checks": [

@@ -4,6 +4,7 @@
  */
 import { defineEntry } from '@earendil-works/pi-durable'
 import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
+import type { Writer } from '../../shared/events.ts'
 
 /** A branch abstract: what conversation `conversation` did, as of entry `at`; `anchor` marks a carrier. */
 export type AbstractData = {
@@ -54,16 +55,10 @@ export type Remote = {
   project: string
   machine: string
   id?: number
-  /** The sender's random key for the message: the target delivers it once, and only the target can reply to it. */
+  /** The sender's random key for the message: the target delivers it once. */
   key: string
 }
-/**
- * An agent's request that later work serves (a branch, an automation): the message the conversation that started it
- * still owed an answer, so the work's result reaches that agent.
- */
-export type Serves = { message: number; from: ConversationId | 'remote'; remote?: Remote }
-
-/** A message or reply delivered to a conversation. */
+/** A message or reply delivered to a conversation; a user's answer or dismissal on a card carries who clicked it. */
 export type DeliveredMessage = {
   id: number
   from: ConversationId | 'user' | 'remote'
@@ -77,19 +72,7 @@ export type DeliveredMessage = {
   remote?: Remote
   failed?: boolean
   stopped?: boolean
-  /** A remote reply sent while work serving the request goes on: the request stays open for the result. */
-  interim?: true
-  /** A branch's final answer the judge weighed before it went to the starter. */
-  judged?: Judged
-  /** The Tailscale login of the person who answered or dismissed on a card. */
-  login?: string
-}
-
-/**
- * The judge's verdict on a branch's final answer `answer` (its entry in the branch): `report`, the probability that it
- * wakes the starter, or `error`, why no verdict came (it then reports).
- */
-export type Judged = { answer: EntryId } & ({ report: number } | { error: string })
+} & Partial<Writer>
 
 /** Message delivered as a conversation input. */
 export const MessageEntry = defineEntry<DeliveredMessage>('board.message')
@@ -102,8 +85,6 @@ export type AutomationInput = {
   id: string
   name: string
   text: string
-  /** Branches whose reply or report the run that created the automation read: its first fire's answer goes to them. */
-  branches?: ConversationId[]
 }
 
 /** Fired trigger delivered to a subscriber. */
