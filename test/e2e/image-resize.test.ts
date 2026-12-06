@@ -41,6 +41,7 @@ it('resizes a pasted image over the limit and sends it', async () => {
   await page.goto(server.url)
   const editor = page.locator('#app [data-ui="composer"] textarea')
   await editor.waitFor()
+  await page.waitForSelector('#app [data-ui="composer"] textarea:not([readonly])')
   // A 3000×2400 PNG of noise: far over 2 MiB, as a phone photo or 5K screenshot would be. It takes a while to make,
   // and the composer may render a new editor meanwhile, so the paste goes to the one on the page once it is made.
   const size = await page.evaluate(async () => {
