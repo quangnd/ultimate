@@ -17,6 +17,7 @@ import instance, {
   stopped,
 } from '../server.ts'
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
+import { until } from '../../../test/helpers.ts'
 import { prepareHarness } from '../../../server/harness.ts'
 import { saveDefinition } from '../../../lib/agents.ts'
 import { writeFamilies } from '../../../lib/families-settings.ts'
@@ -162,14 +163,20 @@ it("refreshes a preview's model catalogs into its own copy of the user's cache",
   await seedUserHome(user, copy)
   vi.stubEnv('ULTIMATE_USER_HOME', copy)
   const { modelRuntime } = await prepareHarness({ ultimateRoot: root, home: join(root, 'home') })
+  let published = 0
   modelRuntime.registerNativeProvider({
     ...fauxProvider().provider,
     id: 'catalog',
     refreshModels: async (refresh) => {
-      await refresh.publish({ persist: { models: [], checkedAt: 2 } })
+      try {
+        await refresh.publish({ persist: { models: [], checkedAt: 2 } })
+      } finally {
+        published++
+      }
     },
   })
   await modelRuntime.refresh({ providers: ['catalog'], allowNetwork: false })
+  await until(() => published === 2)
 
   expect(await readFile(join(pi, 'models-store.json'), 'utf8')).toBe(live)
   expect(JSON.parse(await readFile(join(copy, '.ultimate/models-store.json'), 'utf8'))).toEqual({
