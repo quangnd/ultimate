@@ -48,12 +48,12 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    `.ultimate/settings.json`, keep `lander.checks` as ours: the machine sets those numbers (`diverge-lander-checks`).
    Keep `modelFamilies` as ours too unless `ultimate.models()` lists the models upstream names: a merge once moved
    review and fast to `gpt-6.2-*`, which this machine's catalog does not have.
-   The reviewer-architecture thinking
-   (`.ultimate/agents/reviewer-architecture.thinking.md`) and the Dream thresholds are not core: they should never
-   conflict. The thresholds (55% and 35%) live in the Automations panel, and since upstream 34dcbea1 a new chapter
-   keeps them; if a Fall asleep ever resets them to 70 and 50, edit both again in the panel.
-   Agent files load in sorted order and an overlay needs its base loaded first, so the overlay's name must sort
-   after `reviewer-architecture.md`: do not rename it to sort earlier (`reviewer-architecture-thinking.md` does).
+   The Dream thresholds are not core: they should never conflict. They (55% and 35%) live in the Automations panel,
+   and since upstream 34dcbea1 a new chapter keeps them; if a Fall asleep ever resets them to 70 and 50, edit both
+   again in the panel. An agent overlay in `.ultimate/agents/` needs its base definition upstream: when upstream
+   renames or removes the base, the overlay breaks agent discovery ("addTools needs an earlier definition") and
+   dozens of tests fail at once, so delete the orphan (the reviewer-architecture thinking overlay went this way in the
+   2026-12-09 sync, when upstream replaced the review team with one `reviewer`).
 4. Check that each local change survived: `git diff upstream/main --stat` lists only what the fork adds, and each
    `diverge-*` memory's change is in it.
 5. Run `pnpm check` and the tests of the files you resolved by hand, with the `test` tool (`pnpm test <path>`), never
