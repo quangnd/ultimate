@@ -31,7 +31,9 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
 ## Syncing upstream
 
 1. `git fetch upstream`, then `git merge upstream/main`: a normal merge commit. Never rebase, reset or force-push.
-2. Read every `diverge-*` memory (`memory` lists them) before resolving a conflict, then decide per conflict:
+2. Read every `diverge-*` memory (`memory` lists them) and check each carry against upstream before resolving a
+   conflict: a carry upstream now covers is dropped, but only after its proving test passes on upstream's version
+   under parallel load (run it several times with workers in parallel). Then decide per conflict:
    - upstream already does it: drop ours;
    - upstream restructured the area: re-port our intent onto the new code;
    - unrelated: keep both;
@@ -46,7 +48,7 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    `.ultimate/settings.json`, keep `lander.checks` as ours: the machine sets those numbers (`diverge-lander-checks`).
    Keep `modelFamilies` as ours too unless `ultimate.models()` lists the models upstream names: a merge once moved
    review and fast to `gpt-6.2-*`, which this machine's catalog does not have.
-   The collapsed write/edit cards (`~/.ultimate/extensions/tool-cards`), the reviewer-architecture thinking
+   The reviewer-architecture thinking
    (`.ultimate/agents/reviewer-architecture.thinking.md`) and the Dream thresholds are not core: they should never
    conflict. The thresholds (55% and 35%) live in the Automations panel, and since upstream 34dcbea1 a new chapter
    keeps them; if a Fall asleep ever resets them to 70 and 50, edit both again in the panel.
@@ -54,11 +56,8 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    after `reviewer-architecture.md`: do not rename it to sort earlier (`reviewer-architecture-thinking.md` does).
 4. Check that each local change survived: `git diff upstream/main --stat` lists only what the fork adds, and each
    `diverge-*` memory's change is in it.
-5. Run `pnpm check` and the tests of the files you resolved by hand (`pnpm test <path>`). Then type-check the personal
-   extension against the merged clone: `node scripts/check-extension.ts ~/.ultimate/extensions/tool-cards`. A
-   failure means upstream changed `@/sdk`, `Tool` or `ToolHeader`: fix the extension, which is outside the repository,
-   and check once that a streaming write or edit card stays closed and a finished edit opens (it relies on upstream's
-   `Write` closing when it first renders after streaming and on `Edit`'s `defaultOpen`).
+5. Run `pnpm check` and the tests of the files you resolved by hand, with the `test` tool (`pnpm test <path>`), never
+   bash piped through `tail` or `grep`: a pipe hides the exit code and reports a failing run as passed.
 6. In the report, say whether landing the merge needs a restart: yes when `server/`, `shared/`, `patches/` or
    `pnpm-lock.yaml` changed against the previous main (`git diff --stat HEAD~1 -- server shared patches pnpm-lock.yaml`
    on the merge commit), otherwise no. Tell @ultimate which `diverge-*` memories are now stale or dropped.
@@ -76,10 +75,11 @@ one check.
 
 1. Compare main's checks with yours: `git -C <host clone> show HEAD:.ultimate/settings.json` against your copy. If
    they differ, merge main into your branch before submitting, or the lander's own merge conflicts on that block.
-2. Check the load: `uptime`. This machine idles around 30 (WindowServer, Chrome). Submit only when the 1-minute load
-   is below 35 and `mds_stores` is quiet (`ps -Ao pcpu,comm -r | grep mds_stores`).
+2. Check the load: `uptime`. Submit only when both the 1-minute and the 5-minute load are below 15 and Spotlight is
+   quiet (`ps -Ao pcpu,comm -r | grep -E 'mds_stores|fseventsd'` under about 20%). Wait with short interruptible
+   checks, not one long sleep.
 3. Run `pnpm test:affected` yourself before submitting, and the e2e tests of every file you resolved by hand
-   (`pnpm test:e2e <path>`), so a real failure shows up here first.
+   (`pnpm test:e2e <path>`), with the `test` tool, so a real failure shows up here first.
 
 ## When the lander rejects
 
@@ -88,8 +88,11 @@ its verdict, and decide which kind it is:
 
 - **A test fails on an assertion** in an area the merge touched: a real failure. Fix it.
 - **Timeouts or hook timeouts in tests the merge did not touch**: possibly load, but only provisionally. Run one
-  failing test alone on your branch and on main. It counts as load only if it passes alone on both; then resubmit once
-  when the load is below 35. If it fails alone, it is one of the other causes seen so far:
+  failing test alone on your branch and on a clean main checkout. It counts as load only if it passes alone on both;
+  then resubmit once, unchanged, when the load is quiet (step 2 above). A failure on a quiet machine is a real race,
+  even in a test the merge did not touch: in the 2026-12-06 sync two upstream tests failed on clean main too
+  (instance-previews, image-resize). Reproduce it with several parallel runs on branch and main, fix the test, and
+  never raise its timeout. If it fails alone, it is one of the other causes seen so far:
   - a branch setting the lander ignores (the lander uses main's `lander.checks`, not yours);
   - the 120 s stall guard (`Stalled: no output for 2 min`): a silent run was stopped, so look for a test or check that
     prints nothing for two minutes;
