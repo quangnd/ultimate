@@ -122,10 +122,25 @@ function Tree() {
       }
     }
     for (const id of rootIds()) visit(id)
-    return data
-      .topLevel()
-      .filter((c) => open.has(c.id) || (c.label === 'acp' && !data.hidden().has(c.id)))
-      .map((c) => c.id)
+    const delegatedByRoot = data
+      .conversations()
+      .filter(
+        (c) =>
+          c.external !== undefined &&
+          c.parentConversationId !== undefined &&
+          data.roots().has(c.parentConversationId) &&
+          !data.hidden().has(c.id),
+      )
+    return [
+      ...data
+        .topLevel()
+        .filter(
+          (c) =>
+            open.has(c.id) ||
+            ((c.label === 'acp' || c.external !== undefined) && !data.hidden().has(c.id)),
+        ),
+      ...delegatedByRoot,
+    ].map((c) => c.id)
   })
   const starters = mapArray(flights, (id) => {
     const started = useDocOf(() => id, StartedDoc)
@@ -334,7 +349,7 @@ function Tree() {
           <For each={earlier()}>{(id) => tree(id)}</For>
         </HistoryGroup>
         <HistoryGroup label="Concluded" count={hidden().length}>
-          <For each={concluded()}>{(id) => tree(id, true)}</For>
+          <ConcludedRows families={concluded()} row={(id) => tree(id, true)} />
         </HistoryGroup>
       </div>
     </div>
@@ -425,6 +440,35 @@ function HistoryGroup(props: {
         </CollapsibleContent>
       </Collapsible>
     </Show>
+  )
+}
+
+const concludedBatchSize = 50
+
+function ConcludedRows(props: {
+  families: readonly ConversationId[]
+  row: (id: ConversationId) => JSX.Element
+}) {
+  const [limit, setLimit] = createSignal(concludedBatchSize)
+  const shown = createMemo(() => props.families.slice(0, limit()))
+  const remaining = () => props.families.length - shown().length
+  return (
+    <>
+      <For each={shown()}>{(id) => props.row(id)}</For>
+      <Show when={remaining() > 0}>
+        <div class="flex min-h-7 items-center px-4 pt-1.5 font-mono">
+          <Button
+            class="-ml-1.5 px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground max-md:min-h-11"
+            onClick={() => setLimit((count) => count + concludedBatchSize)}
+            size={null}
+            variant={null}
+          >
+            Show {Math.min(concludedBatchSize, remaining())} older
+            {remaining() > concludedBatchSize ? ` · ${remaining()} more` : ''}
+          </Button>
+        </div>
+      </Show>
+    </>
   )
 }
 
@@ -561,7 +605,11 @@ function StandingRow(props: { id?: ConversationId }) {
   const state = createMemo(() => {
     const current = facts()
     return current
-      ? conversationState(current, data.log(), data.timers())
+      ? conversationState(
+          current,
+          current.kind === 'primary' ? data.log() : data.logOf(current.id),
+          data.timers(),
+        )
       : waitingOnUser(data.log()) > 0
         ? 'waits'
         : 'idle'
