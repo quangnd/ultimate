@@ -46,14 +46,15 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    written in React (`web.tsx`) shows an error card after a merge: move it with `extensions/README.md` "Moving a React
    facet to Solid". In
    `.ultimate/settings.json`, keep `lander.checks` as ours: the machine sets those numbers (`diverge-lander-checks`).
-   Keep `modelFamilies` as ours too unless `ultimate.models()` lists the models upstream names: a merge once moved
-   review and fast to `gpt-6.2-*`, which this machine's catalog does not have.
-   The Dream thresholds are not core: they should never conflict. They (55% and 35%) live in the Automations panel,
-   and since upstream 34dcbea1 a new chapter keeps them; if a Fall asleep ever resets them to 70 and 50, edit both
-   again in the panel. An agent overlay in `.ultimate/agents/` needs its base definition upstream: when upstream
-   renames or removes the base, the overlay breaks agent discovery ("addTools needs an earlier definition") and
-   dozens of tests fail at once, so delete the orphan (the reviewer-architecture thinking overlay went this way in the
-   2026-12-09 sync, when upstream replaced the review team with one `reviewer`).
+   Families are not carried in the project file any more: since the 2026-12-12 sync (v2) upstream's settings.json has no
+   `families`, and this machine's live ones sit in `~/.ultimate/model-families.json`. If a merge brings `families`
+   back there, drop them unless the models upstream names are missing from `ultimate.models()`.
+   Since v2 there are no Dream automations (the built-in compaction-nudge replaces them). An agent overlay in
+   `.ultimate/agents/` needs its base definition upstream: when upstream renames or removes the base, the overlay breaks
+   agent discovery ("addTools needs an earlier definition") and dozens of tests fail at once, so delete the orphan (the reviewer-architecture overlay went this way in the 2026-12-09 sync).
+   `.ultimate/agents/reviewer.md` is upstream's file with two lines changed (`model: openai-codex/gpt-6.2-astra`,
+   `thinking: high`), because upstream pins a model provider this machine does not have: take upstream's file and
+   re-apply those two lines.
 4. Check that each local change survived: `git diff upstream/main --stat` lists only what the fork adds, and each
    `diverge-*` memory's change is in it.
 5. Run `pnpm check` and the tests of the files you resolved by hand, with the `test` tool (`pnpm test <path>`), never
