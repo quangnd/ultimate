@@ -51,6 +51,7 @@ async function fixture() {
     onOpen: () => {},
     onClose: () => {},
     notice: () => {},
+    react: () => {},
   } as unknown as ExtensionHost
   const service = workspaces(host)
   prepared.registry.install(workspaceExtension(host))

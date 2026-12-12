@@ -46,9 +46,9 @@ it('groups by meaning, whoever owns the task, and keeps an unknown kind under it
   expect(
     meaning(
       task('ultimate.automation-scheduler', { status: 'sleeping', phase: 'sleep', until: at }),
-      { automation: 'Dream before compaction' },
+      { automation: 'Nightly summary' },
     ),
-  ).toMatchObject({ group: 'scheduled', text: 'Dream before compaction', until: at })
+  ).toMatchObject({ group: 'scheduled', text: 'Nightly summary', until: at })
   expect(
     meaning(task('workspaces.lander', { status: 'running', phase: 'land' }), {
       conversation: 7 as ConversationId,
@@ -66,21 +66,6 @@ it('groups by meaning, whoever owns the task, and keeps an unknown kind under it
       undefined,
     ),
   ).toMatchObject({ group: 'running', text: 'Subagent' })
-  expect(
-    meaning(
-      task(
-        'acp.anchor',
-        { status: 'running', phase: 'done' },
-        {
-          conversations: [12 as ConversationId],
-        },
-      ),
-      undefined,
-    ),
-  ).toMatchObject({ group: 'running', text: 'Antigravity' })
-  expect(meaning(task('acp.turn', { status: 'sleeping', phase: 'wait' }), undefined)).toMatchObject(
-    { group: 'running', text: 'Antigravity turn' },
-  )
   expect(
     meaning(task('conversations.summary', { status: 'running', phase: 'generate' }), {
       conversation: 5 as ConversationId,

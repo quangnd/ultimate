@@ -1,11 +1,11 @@
 import type {
   ConversationId,
-  EntryId,
   EntryRecord,
   Task,
   ToolExecutionApi,
 } from '@earendil-works/pi-durable'
-import { apis, openers, until, createTestExtensionHost } from '../../../test/helpers.ts'
+import { apis, eventHost, openers, until, createTestExtensionHost } from '../../../test/helpers.ts'
+import { RunFailed } from '../../inbox/api.ts'
 import { BACKGROUND_CONTEXT as context, awaitWithContext } from '@earendil-works/chord/context'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { obj } from '@earendil-works/pi-schema'
@@ -30,10 +30,10 @@ import {
 import { afterEach, expect, it } from 'vitest'
 import watchdog, { diagnose, RETRY_DELAYS_MS, WAKE_POLL_MS } from '../server.ts'
 import { createWake, SETTLE_MS, TICK_MS } from '../wake.ts'
+import { LEFT_OUT, REFUSAL_HINT } from '../refusal.ts'
 import { WatchdogApi } from '../api.ts'
 import { Messages } from '../../messages/api.ts'
 import { Standing, Subagents } from '../../subagents/api.ts'
-import { Roots, Tally } from '../../lineage/api.ts'
 import subagents from '../../subagents/server.ts'
 import { Workspaces } from '../../workspaces/workspaces.ts'
 import { concludedIn } from '../../conversations/projection.ts'
@@ -93,8 +93,10 @@ async function fixture(
   const services = apis()
   services.provided.set('conversations', { concludedIn })
   services.provided.set('workspaces', { doc: Workspaces, get: async () => undefined })
+  const events = eventHost(() => harness, 'test')
   const host = createTestExtensionHost({
     ...services,
+    emit: events.emit,
     harness: () => harness,
     metadata: Metadata,
     notice: (text: string) => notices.push(text),
@@ -363,6 +365,14 @@ it('reports a branch failure once, with its title, error and last tool step; rep
     },
   ])
   expect(await f.failures(1_000_001)).toEqual([])
+  const failed = await eventHost(() => f.harness, 'test').eventLog.recent({ events: [RunFailed] })
+  expect(failed.map((event) => event.data)).toEqual([
+    {
+      conversation: branch,
+      text: `#${branch} "Fix the build" failed: invalid model configuration`,
+      owner: 'ultimate',
+    },
+  ])
 })
 
 it('routes an owned child failure only to its parent', async () => {
@@ -375,27 +385,6 @@ it('routes an owned child failure only to its parent', async () => {
   await until(async () => (await f.entries(parent)).length === 1)
   expect(await f.entries()).toHaveLength(0)
   expect(await f.entries(parent, 'subagents.report')).toHaveLength(0)
-})
-
-it('routes a failure owned by a tally, such as a scheduled run, to @ultimate', async () => {
-  const f = await fixture((transcript) =>
-    inputText(transcript) === 'fail' ? error() : fauxAssistantMessage('ok'),
-  )
-  const tally = await f.conversation('Project')
-  await f.harness.commit(async (tx) => {
-    ;(await tx.doc(Roots, ROOT_CONVERSATION_ID)).roots.push(tally)
-    ;(await tx.doc(Tally, tally)).since = 1 as EntryId
-  }, context)
-  const run = await f.conversation('Chief of staff: planning', tally)
-  await (await f.submit(run, 'fail')).wait(context)
-  await until(async () => (await f.entries()).length === 1)
-  expect((await f.entries())[0].data).toMatchObject({
-    conversation: run,
-    title: 'Chief of staff: planning',
-  })
-  expect(await f.entries(tally)).toHaveLength(0)
-  await f.harness.waitForIdle(context)
-  expect((await f.tasks()).map((task) => task.state.status)).not.toContain('faulted')
 })
 
 it('reports a run that a crash interrupted at once, without a retry', async () => {
@@ -997,6 +986,35 @@ it('reports a broken login at once, with a hint to log in again and no retry', a
   const inputs = (await f.host.scanSubmissions({ conversationId: branch }, 100, undefined, context))
     .items
   expect(inputs.some((input) => input.requestId?.startsWith('watchdog-retry:'))).toBe(false)
+})
+
+it('leaves a refused message out of later requests, so the next unrelated turn is answered', async () => {
+  const sent: string[][] = []
+  const f = await fixture((transcript) => {
+    const texts = transcript.messages.flatMap((message) =>
+      message.role === 'user' && typeof message.content === 'string' ? [message.content] : [],
+    )
+    if (texts.some((text) => text.includes('[run failed]'))) return fauxAssistantMessage('ok')
+    sent.push(texts)
+    return texts.some((text) => text.includes('flagged'))
+      ? {
+          ...fauxAssistantMessage('', {
+            stopReason: 'error',
+            errorMessage: 'Cyber safeguards flagged this message.',
+          }),
+          rawStopReason: 'refusal',
+        }
+      : fauxAssistantMessage('ok')
+  })
+  const branch = await f.conversation('Refused')
+  await (await f.submit(branch, 'a flagged question')).wait(context)
+  await until(async () => (await f.entries()).length === 1)
+  expect((await f.entries())[0].data).toMatchObject({ retried: false, hint: REFUSAL_HINT })
+  expect(await f.entries(branch, 'watchdog.left-out')).toHaveLength(1)
+  await (await f.submit(branch, 'an unrelated question')).wait(context)
+  expect(sent.at(-1)).toContain('an unrelated question')
+  expect(sent.at(-1)).toContain(LEFT_OUT)
+  expect(sent.at(-1)!.some((text) => text.includes('flagged'))).toBe(false)
 })
 
 // Real errors from failed runs, and what the card's next step is.
