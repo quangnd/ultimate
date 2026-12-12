@@ -42,7 +42,6 @@ import {
 } from '../../lib/errors.shared.ts'
 import { spawnGroup, stopGroup, sweepPidFiles } from '../../lib/process-group.ts'
 import { within } from '../../lib/timers.shared.ts'
-import { notOnWindows } from '../../lib/platform.ts'
 import type { Group, GroupProcess } from '../../lib/process-group.ts'
 import { Previews } from '../conversations/api.ts'
 import { InstanceApi } from './api.ts'
@@ -454,7 +453,6 @@ export default function instanceExtension(
     let pendingHome: string | undefined
     try {
       context.abortSignal?.throwIfAborted()
-      notOnWindows('Instance previews')
       if (args.home !== undefined && !isAbsolute(args.home))
         throw new Error(
           `home must be an absolute path, got ${JSON.stringify(args.home)}: "~" is not expanded, so build it from $HOME`,

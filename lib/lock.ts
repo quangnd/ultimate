@@ -1,5 +1,4 @@
 import { lstat, readFile, writeFile, unlink, rename } from 'node:fs/promises'
-import { basename } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { identify } from './process-group.ts'
 import { pace } from './timers.shared.ts'
@@ -100,7 +99,7 @@ export async function acquireLock(
         }
         if (Date.now() >= deadline)
           throw new Error(
-            basename(path) === 'ultimate.lock'
+            path.endsWith('/ultimate.lock')
               ? `Ultimate is already running (pid ${owner?.pid ?? 'unknown'}) at http://127.0.0.1:${owner?.port ?? 'unknown'}${owner?.project ? ` for project ${owner.project}` : ''}`
               : `Ultimate core already owns this storage (pid ${owner?.pid ?? 'unknown'})`,
             { cause: error },

@@ -1,7 +1,7 @@
 import { createReadStream } from 'node:fs'
 import { mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { basename, extname, join, relative, resolve } from 'node:path'
+import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { inExtensionTests } from '../shared/extension-api.ts'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
@@ -9,7 +9,6 @@ import { exec } from '../lib/exec.ts'
 import { inProcess, ignoring, isMissing } from '../lib/errors.shared.ts'
 import { debounce } from '../lib/timers.shared.ts'
 import { writeTextAtomically } from '../lib/json-file.ts'
-import { below, inside, samePath, slash } from '../lib/platform.ts'
 import { discoverExtensions, webFacet } from '../lib/discovery.ts'
 import { discoveryRoots } from '../lib/project-paths.ts'
 import { projectSettings, useProjectSetup } from '../lib/project-setup.ts'
@@ -108,7 +107,7 @@ export async function createWeb(options: {
     },
     () => undefined,
   )
-  let inputs = new Set(manifest?.inputs.map((file) => slash(file)))
+  let inputs = new Set(manifest?.inputs)
   let brokenRoots = manifest?.broken ?? []
   const retired = new Map(Object.entries(manifest?.retired ?? {}))
   let stale = !manifest || !(await fresh(manifest))
@@ -217,7 +216,8 @@ export async function createWeb(options: {
       if ('inputs' in result) break
       const file = result.error.file
       const facet =
-        file && targets.find((entry) => webFacet(entry.files) && inside(file, entry.target))
+        file &&
+        targets.find((entry) => webFacet(entry.files) && file.startsWith(entry.target + sep))
       if (!facet || facet.name in broken) {
         failed = `The web UI did not build${file ? ` (${relative(ultimateRoot, file)})` : ''}: ${result.error.message}`
         options.notice(failed)
@@ -275,7 +275,7 @@ export async function createWeb(options: {
     await writeTextAtomically(join(folder, 'manifest.json'), JSON.stringify(next))
     manifest = next
     identity = await appIdentity(projectRoot, userHome)
-    inputs = new Set(next.inputs.map((file) => slash(file)))
+    inputs = new Set(next.inputs)
     brokenRoots = next.broken
     servableWhileStale = await builtWithCurrentSettings(next)
     const staleOnPublish =
@@ -323,16 +323,13 @@ export async function createWeb(options: {
     scheduleUpdate.cancel()
     if (options.pages() > 0) scheduleUpdate()
   }
-  const tests = (file: string) => roots.some((root) => inExtensionTests(below(file, root) ?? ''))
+  const inside = (file: string, root: string) => file === root || file.startsWith(root + sep)
+  const tests = (file: string) =>
+    roots.some((root) => inside(file, root) && inExtensionTests(relative(root, file)))
   const onChange = (file: string) => {
-    if (settings.some((known) => samePath(file, known))) return settingsSaved(file)
-    if (slash(file).includes('/node_modules/') || tests(file)) return
-    if (
-      inside(file, webRoot) ||
-      always.some((known) => samePath(file, known)) ||
-      inputs.has(slash(file))
-    )
-      return touched(file)
+    if (settings.includes(file)) return settingsSaved(file)
+    if (file.includes(`${sep}node_modules${sep}`) || tests(file)) return
+    if (inside(file, webRoot) || always.includes(file) || inputs.has(file)) return touched(file)
     if (basename(file) === 'api.ts' && roots.some((root) => inside(file, root)))
       inProcess('a changed api.ts may change which facets the bundle holds', settingsChanged(file))
     if (roots.some((root) => inside(file, root)))
@@ -340,15 +337,14 @@ export async function createWeb(options: {
         'the web file watcher belongs to this process',
         realpath(file).then(
           (real) =>
-            (inputs.has(slash(real)) || brokenRoots.some((root) => inside(real, root))) &&
-            touched(file),
+            (inputs.has(real) || brokenRoots.some((root) => inside(real, root))) && touched(file),
           () => touched(file),
         ),
       )
   }
   const onStructure = (file: string) => {
-    if (settings.some((known) => samePath(file, known))) return settingsSaved(file)
-    if (slash(file).includes('/node_modules/') || tests(file)) return
+    if (settings.includes(file)) return settingsSaved(file)
+    if (file.includes(`${sep}node_modules${sep}`) || tests(file)) return
     if (inside(file, webRoot) || roots.some((root) => inside(file, root))) return touched(file)
   }
   const structure = ['add', 'unlink', 'addDir', 'unlinkDir'] as const

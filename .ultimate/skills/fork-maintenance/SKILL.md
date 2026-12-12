@@ -38,8 +38,7 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    - upstream restructured the area: re-port our intent onto the new code;
    - unrelated: keep both;
    - unsure: ask the user with a card, naming the memory and the two options.
-3. Expected conflict spots: the Windows port's one-line call sites (`lib/`, `server/`, `bin/`; upstream renames
-   modules, such as `errors.ts` to `errors.shared.ts`, so re-point the port's imports), `extensions/workspaces/workspaces.ts` (our
+3. Expected conflict spots: `extensions/workspaces/workspaces.ts` (our
    release fixes sit in `release()`) and `extensions/browser/` (our fail-fast SDK step and its e2e test, which should
    use upstream's `createTestExtensionHost`). The voice controls carry was dropped in the 2026-11-29 sync: upstream's
    dictation covers them. A personal or project facet still

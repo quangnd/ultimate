@@ -52,7 +52,6 @@ import { backUpBeforeSwap } from './swap-backup.ts'
 import { inspectAndMigrateStoreOnOpen, migrateChaptersBeforeOpen } from './migrate-v2.ts'
 import type { V2MigrationSummary } from '../lib/v2-migration.ts'
 import { spawn } from '../lib/spawn.ts'
-import { gitBashPath } from '../lib/shell.ts'
 import { delegatedCore, isolateWork, workMemoryMax, workSpawn } from '../lib/cgroup.ts'
 import { applyHttpProxySettings, configureHttpDispatcher } from './http.ts'
 import type { ConversationSummary, Notice } from '../shared/protocol.ts'
@@ -179,7 +178,6 @@ export async function prepareHarness(options: HostOptions, holdWebForSwap?: Hold
     ...(startedOnOwnUserHome ? { modelsStorePath: privateModelsStore(userHome) } : {}),
   })
   const settings = SettingsManager.create(projectRoot)
-  const shellPath = settings.getShellPath() ?? gitBashPath()
   const otel = await startPiOpenTelemetry(projectRoot).catch((error: unknown) => {
     options.report?.({
       level: 'error',
@@ -196,11 +194,7 @@ export async function prepareHarness(options: HostOptions, holdWebForSwap?: Hold
   const processHelperExecutionEnv = ({ cwd = projectRoot }: EnvTarget) => {
     let found = envs.get(cwd)
     if (!found) {
-      found = new NodeExecutionEnv({
-        cwd,
-        spawn: workSpawn(spawn),
-        ...(shellPath && { shellPath }),
-      })
+      found = new NodeExecutionEnv({ cwd, spawn: workSpawn(spawn) })
       envs.set(cwd, found)
     }
     return found

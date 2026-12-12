@@ -15,7 +15,6 @@ import { watchSteer } from '../../lib/steer.ts'
 import { within as withinDeadline } from '../../lib/timers.shared.ts'
 import { safeToRerun } from '../../lib/replay.ts'
 import { errnoCode, inProcess, ignoring, isMissing, meansNone } from '../../lib/errors.shared.ts'
-import { notOnWindows } from '../../lib/platform.ts'
 import type { TestHook } from '../../web/src/sdk/test-hook.ts'
 
 declare global {
@@ -46,7 +45,6 @@ export async function playwrightChromiums(
 }
 
 export async function browserBinary() {
-  notOnWindows('The browser tool')
   const candidates = [
     process.env.ULTIMATE_CHROMIUM,
     '/usr/bin/chromium',
