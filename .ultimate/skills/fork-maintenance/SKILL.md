@@ -51,9 +51,8 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    Since v2 there are no Dream automations (the built-in compaction-nudge replaces them). An agent overlay in
    `.ultimate/agents/` needs its base definition upstream: when upstream renames or removes the base, the overlay breaks
    agent discovery ("addTools needs an earlier definition") and dozens of tests fail at once, so delete the orphan (the reviewer-architecture overlay went this way in the 2026-12-09 sync).
-   `.ultimate/agents/reviewer.md` is upstream's file with two lines changed (`model: openai-codex/gpt-6.2-astra`,
-   `thinking: high`), because upstream pins a model provider this machine does not have: take upstream's file and
-   re-apply those two lines.
+   The reviewer is not an overlay any more: upstream's `agents/reviewer.md` follows `family: review`, and this machine's
+   review family sits in `~/.ultimate/model-families.json` (since the 2026-12-14 sync).
 4. Check that each local change survived: `git diff upstream/main --stat` lists only what the fork adds, and each
    `diverge-*` memory's change is in it.
 5. Run `pnpm check` and the tests of the files you resolved by hand, with the `test` tool (`pnpm test <path>`), never
