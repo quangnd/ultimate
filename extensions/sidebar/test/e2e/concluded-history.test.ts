@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { chromium } from 'playwright-core'
 import { expect, it } from 'vitest'
-import { prebuiltServer, post, temp } from '../../../../test/helpers.ts'
+import { prebuiltServer, post, temp, until } from '../../../../test/helpers.ts'
 import { browserBinary } from '../../../browser/server.ts'
 
 it('aligns the older-history label with the sidebar and gives it a 44 px phone target', async ({
@@ -28,8 +28,16 @@ it('aligns the older-history label with the sidebar and gives it a 44 px phone t
   const page = await browser.newPage({ viewport: { width: 375, height: 812 }, hasTouch: true })
   await page.goto(server.url)
   await page.waitForURL(/[?&]conversation=\d+/)
-  await page.getByRole('button', { name: 'Toggle sidebar' }).click()
   const heading = page.getByRole('button', { name: 'Concluded conversations' })
+  const inView = async () => {
+    const box = await heading.boundingBox()
+    return !!box && box.x >= 0 && box.x < 375
+  }
+  for (let attempt = 0; !(await inView()); attempt++) {
+    if (attempt === 3) throw new Error('The sidebar did not open')
+    await page.getByRole('button', { name: 'Toggle sidebar' }).click()
+    await until(inView, 3000).catch(() => undefined)
+  }
   await heading.click()
   const older = page.getByRole('button', { name: 'Show 1 older', exact: true })
   await older.scrollIntoViewIfNeeded()
