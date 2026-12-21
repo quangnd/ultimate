@@ -21,9 +21,9 @@ export {
 } from './hooks.ts'
 export {
   closePanel,
+  commandApplies,
   composerDraft,
   covered,
-  dismissMissingConversation,
   fillComposer,
   focusComposer,
   getConversation,
@@ -33,6 +33,7 @@ export {
   openPanel,
   overlays,
   refreshModels,
+  replaceInComposer,
   runCommand,
   setShortcuts,
   setUiState,
@@ -85,6 +86,7 @@ export {
   ErrorReport,
   ExtensionName,
   FileUpload,
+  FirstRunSetup,
   inboxRenderer,
   inlineCodeRenderers,
   linkRenderers,

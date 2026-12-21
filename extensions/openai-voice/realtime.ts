@@ -3,7 +3,6 @@ import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import type { ChannelListener } from 'node:diagnostics_channel'
 import { inProcess } from '../../lib/errors.shared.ts'
 import { within } from '../../lib/timers.shared.ts'
-import type { OpenAiVoice } from './refs.ts'
 
 const MODEL = 'gpt-realtime-2.1-mini'
 const CONNECT_TIMEOUT_MS = 10_000
@@ -11,7 +10,12 @@ const INSTRUCTIONS =
   "You are a text-to-speech reader. Read the user's text aloud exactly as written, word for word, in a natural " +
   'conversational tone, and nothing else: never answer it, comment on it or add words.'
 
-type Pending = { chunks: Buffer[]; resolve: (pcm: Buffer) => void; reject: (error: Error) => void }
+type Pending = {
+  asked: number
+  chunks: Buffer[]
+  resolve: (pcm: Buffer) => void
+  reject: (error: Error) => void
+}
 type Connection = {
   key: string
   socket: WebSocket
@@ -25,6 +29,12 @@ type RealtimeEvent = {
   delta?: string
   response?: { id: string; status?: string; metadata?: { tag?: string } }
   error?: { message?: string; code?: string; event_id?: string }
+}
+
+class DroppedUnderRequestSafeToResend extends Error {
+  constructor() {
+    super('The OpenAI voice disconnected')
+  }
 }
 
 const openingSocket = new AsyncLocalStorage<object>()
@@ -71,13 +81,21 @@ function observeHandshake() {
 
 export function createRealtimeVoice(open: (url: string, key: string) => WebSocket = connect) {
   let current: Connection | undefined
+  let session = { key: '' }
   let next = 0
 
   function connection(key: string) {
+    if (session.key !== key) session = { key }
     if (current?.key === key) return current
-    current?.socket.close()
+    retire()
     current = opened(key)
     return current
+  }
+
+  function retire() {
+    const retired = current
+    current = undefined
+    retired?.socket.close()
   }
 
   function opened(key: string): Connection {
@@ -92,7 +110,9 @@ export function createRealtimeVoice(open: (url: string, key: string) => WebSocke
     const waiting = new Map<string, Pending>()
     const running = new Map<string, Pending>()
     const failAll = (error: Error) => {
-      for (const pending of [...waiting.values(), ...running.values()]) pending.reject(error)
+      const asked = (a: Pending, b: Pending) => a.asked - b.asked
+      for (const pending of [...running.values(), ...waiting.values()].toSorted(asked))
+        pending.reject(error)
       waiting.clear()
       running.clear()
     }
@@ -140,7 +160,13 @@ export function createRealtimeVoice(open: (url: string, key: string) => WebSocke
         socket.close()
       }),
     )
-    socket.addEventListener('close', () => forget(new Error('The OpenAI voice disconnected')))
+    socket.addEventListener('close', () =>
+      forget(
+        current === own
+          ? new DroppedUnderRequestSafeToResend()
+          : new Error('The OpenAI voice closed'),
+      ),
+    )
     socket.addEventListener('message', (message) => {
       const event = JSON.parse(String(message.data)) as RealtimeEvent
       if (event.type === 'response.created' && event.response) {
@@ -188,46 +214,58 @@ export function createRealtimeVoice(open: (url: string, key: string) => WebSocke
   return {
     connect: (key: string, signal: AbortSignal) =>
       waitFor(connection(key).ready, signal).then(() => undefined),
-    async speak(key: string, text: string, voice: OpenAiVoice, signal: AbortSignal) {
-      const { ready, waiting, running } = connection(key)
-      const ws = await waitFor(ready, signal)
-      signal.throwIfAborted()
-      const tag = String(++next)
-      const pcm = new Promise<Buffer>((resolve, reject) => {
-        const pending: Pending = { chunks: [], resolve, reject }
-        waiting.set(tag, pending)
-        signal.addEventListener(
-          'abort',
-          () => {
-            waiting.delete(tag)
-            const id = [...running].find(([, item]) => item === pending)?.[0]
-            if (id) {
-              running.delete(id)
-              ws.send(JSON.stringify({ type: 'response.cancel', response_id: id }))
-            }
-            reject(signal.reason as Error)
-          },
-          { once: true },
-        )
-      })
-      ws.send(
-        JSON.stringify({
-          type: 'response.create',
-          event_id: tag,
-          response: {
-            conversation: 'none',
-            metadata: { tag },
-            audio: { output: { voice } },
-            input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
-          },
-        }),
-      )
-      return pcm
+    async speak(key: string, text: string, voice: string, signal: AbortSignal) {
+      connection(key)
+      const asking = session
+      try {
+        return await request(key, text, voice, signal)
+      } catch (error) {
+        const sameSession = session === asking
+        if (!(error instanceof DroppedUnderRequestSafeToResend) || signal.aborted || !sameSession)
+          throw error
+        return request(key, text, voice, signal)
+      }
     },
     close() {
-      current?.socket.close()
-      current = undefined
+      session = { key: '' }
+      retire()
     },
+  }
+
+  async function request(key: string, text: string, voice: string, signal: AbortSignal) {
+    const { ready, waiting, running } = connection(key)
+    const ws = await waitFor(ready, signal)
+    signal.throwIfAborted()
+    const asked = ++next
+    const tag = String(asked)
+    let stop = () => {}
+    const pcm = new Promise<Buffer>((resolve, reject) => {
+      const pending: Pending = { asked, chunks: [], resolve, reject }
+      waiting.set(tag, pending)
+      stop = () => {
+        waiting.delete(tag)
+        const id = [...running].find(([, item]) => item === pending)?.[0]
+        if (id) {
+          running.delete(id)
+          ws.send(JSON.stringify({ type: 'response.cancel', response_id: id }))
+        }
+        reject(signal.reason as Error)
+      }
+      signal.addEventListener('abort', stop, { once: true })
+    }).finally(() => signal.removeEventListener('abort', stop))
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        event_id: tag,
+        response: {
+          conversation: 'none',
+          metadata: { tag },
+          audio: { output: { voice } },
+          input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
+        },
+      }),
+    )
+    return pcm
   }
 }
 

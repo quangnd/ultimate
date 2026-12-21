@@ -243,6 +243,11 @@ export interface CommandContribution {
    * though not while a dialog is open.
    */
   whileTyping?: boolean
+  /**
+   * The command only shows a place (a surface, panel, Settings section or dialog) and changes nothing, so an agent may
+   * offer it as a `#open-<id>` link the user clicks (see the `open` extension).
+   */
+  opens?: boolean
   /** Hide the command when this returns false. */
   when?(context: UltimateContext): boolean
   /** Return a promise to have its failure reported. */
@@ -306,6 +311,14 @@ export const ParkedRuns = definePoint<null, ReadonlySet<ConversationId>>('ultima
 export const RunStart = definePoint<TaskId | undefined, number | undefined>('ultimate.runStart')
 /** Whether the viewer folds work; undefined leaves existing compact contributions in control. */
 export const CompactEnabled = definePoint<null, boolean | undefined>('ultimate.compactEnabled')
+/**
+ * First-run setup (`onboarding` provides it: Get ready): `choosing` while setup has not saved a default model yet, so
+ * the model a conversation got by default is not the user's choice, and `open` reopens setup. Undefined while nothing
+ * provides it.
+ */
+export const FirstRunSetup = definePoint<null, { choosing: boolean; open: () => void }>(
+  'ultimate.firstRunSetup',
+)
 
 /** A short description of a step in the current work run. */
 export type WorkNarratorStep = {
@@ -404,14 +417,19 @@ export const ErrorReport = definePoint<
 
 /**
  * Where the composer puts a file that is not an inline image (`attachments` provides it). `upload` stores the file,
- * stops when `signal` aborts (the chip was removed), and resolves with the `path` the prompt references. Files up to
- * `maxBytes` attach, and the host keeps them `keptMs`. Without a provider only images attach.
+ * reports bytes sent through `progress`, stops when `signal` aborts (the chip was removed), and resolves with the
+ * `path` the prompt references. A file attaches when it is at most `maxBytes(file)`; `limits` says so in words
+ * ("up to 8 MB"). The host keeps files `keptMs`. Without a provider only images attach.
  */
 export const FileUpload = definePoint<
   null,
   | {
-      upload: (file: File, options: { signal: AbortSignal }) => Promise<{ path: string }>
-      maxBytes: number
+      upload: (
+        file: File,
+        options: { signal: AbortSignal; progress?: (sent: number) => void },
+      ) => Promise<{ path: string }>
+      maxBytes: (file: File) => number
+      limits: string
       keptMs: number
     }
   | undefined
