@@ -29,10 +29,13 @@ it('aligns the older-history label with the sidebar and gives it a 44 px phone t
   await page.goto(server.url)
   await page.waitForURL(/[?&]conversation=\d+/)
   const heading = page.getByRole('button', { name: 'Concluded conversations' })
-  const inView = async () => {
-    const box = await heading.boundingBox()
-    return !!box && box.x >= 0 && box.x < 375
-  }
+  const inView = () =>
+    page.evaluate(() => {
+      const box = document
+        .querySelector('[aria-label="Concluded conversations"]')
+        ?.getBoundingClientRect()
+      return !!box && box.x >= 0 && box.x < innerWidth
+    })
   for (let attempt = 0; !(await inView()); attempt++) {
     if (attempt === 3) throw new Error('The sidebar did not open')
     await page.getByRole('button', { name: 'Toggle sidebar' }).click()
