@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess, ExecFileOptions, SpawnOptions } from 'node:child_process'
-import { isNoProcess } from './errors.shared.ts'
+import { isNoProcess, isPermissionDenied } from './errors.shared.ts'
 import { deadline } from './timers.shared.ts'
 
 export type Request =
@@ -33,7 +33,7 @@ function signalGroup(child: ChildProcess, name?: NodeJS.Signals | number) {
   try {
     process.kill(-child.pid, name)
   } catch (error) {
-    if (!isNoProcess(error)) child.emit('error', error)
+    if (!isNoProcess(error) && !isPermissionDenied(error)) child.emit('error', error)
   }
 }
 
