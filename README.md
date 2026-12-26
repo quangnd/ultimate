@@ -8,6 +8,11 @@
 > change things as I go, fundamental ones included, without migration paths or regard for anyone building on top.
 > Whether that works for you is your call. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+**Using Pi Roam?** Ultimate also exists as a set of plugins for
+[Pi Roam](https://github.com/earendil-works/pi/tree/main/apps/roam), on the branch
+[`roam`](https://github.com/HazAT/ultimate/tree/roam). It is the same way of working, built anew: one lasting
+conversation per project that hands work to other agents. This page is about the app, which doesn't need it.
+
 A coding agent you specialize for the project you work on. Start it in your repository and it is Pi's coding agent in a
 web UI. Then build what this project needs into it, such as custom tools, panels, subagents, skills, or whole screens,
 and keep them in the project's `.ultimate/` folder. Everyone who works on the project boots the same specialized agent,
@@ -161,17 +166,15 @@ bringing into your copy, changing nothing without your yes. See what's new, pull
 
 ### Recommended models
 
-We recommend running @ultimate and the coordinators on Claude Code Opus 5.5 (`claude-code/claude-opus-5-5`); the
-other agents are your choice. Both run on the default family, and the model you choose on Get ready becomes that
-family's model with thinking high, so it is what @ultimate, new conversations and branches start on. Get ready
-pre-selects Opus 5.5 when Claude Code is logged in, otherwise `openai-codex/gpt-6-astra` with a ChatGPT login,
-otherwise the first model you are logged in for. Later, the model picker changes only the conversation it is opened
-in; the default family is changed in Settings → Agents & model families (⌘K → **Model families…**). (This repository puts its
-coordinator on the `lead` family, set to Opus 5.5 with high thinking in `.ultimate/settings.json`.) To set Claude Code
-up, install the CLI (`npm install -g @anthropic-ai/claude-code`) and run `claude auth login`; ⌘K → **Claude Code
-setup…** shows the login status. The
-[Claude Code provider](extensions/claude-code/README.md) is experimental: it depends on Claude Code's protocol and
-account limits, and subscription coverage is not guaranteed.
+We recommend running @ultimate and the coordinators on Claude Code Opus 5.6 (`claude-code/claude-opus-5-6`); the other
+agents are your choice. Both run on the default family, and the model you choose on Get ready becomes that family's
+model with thinking high, so it is what @ultimate, new conversations and branches start on. Get ready pre-selects Opus
+5.6 when Claude Code is logged in, otherwise `openai-codex/gpt-6-astra` with a ChatGPT login, otherwise the first
+model you are logged in for. Later, the model picker changes only the conversation it is opened in; the default family
+is changed in Settings → Agents & model families (⌘K → **Model families…**). To set Claude Code up, install the CLI
+(`npm install -g @anthropic-ai/claude-code`) and run `claude auth login`; ⌘K → **Claude Code setup…** shows the login
+status. The [Claude Code provider](extensions/claude-code/README.md) is experimental: it depends on Claude Code's
+protocol and account limits, and subscription coverage is not guaranteed.
 
 ### Terminal status
 
