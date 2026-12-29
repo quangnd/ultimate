@@ -172,7 +172,7 @@ async function onlyIgnored(workspace: WorkspaceIndex['items'][string], repo: str
 }
 async function clearInterruptedRemoval(workspace: WorkspaceIndex['items'][string]) {
   const { source, path, branch, base } = workspace
-  const holdsOnlyIgnoredFiles = !(await onDisk(path)) || (await onlyIgnored(workspace))
+  const holdsOnlyIgnoredFiles = !(await onDisk(path)) || (await onlyIgnored(workspace, source))
   if (!holdsOnlyIgnoredFiles || (await git(source, 'rev-parse', `refs/heads/${branch}`)) !== base)
     throw new Error(
       `The checkout at ${path} lost its .git file, and ${holdsOnlyIgnoredFiles ? `its branch ${branch} has moved` : 'it holds files Git does not ignore'}, so nothing was deleted. Move that folder away, then run: git -C ${shellWord(source)} worktree remove ${shellWord(path)}`,
