@@ -1,6 +1,6 @@
 ---
 name: fork-maintenance
-description: 'Keep this fork in step with upstream and register what it changes: merge upstream/main (the user says "sync đi" or presses Update with @ultimate on a diverged clone), and close out any branch that changes core files with a divergence report. Use before merging upstream, and before the final report of a branch that touches core.'
+description: 'Keep this fork in step with upstream and register what it changes: merge upstream/durable (the user says "sync đi" or presses Update with @ultimate on a diverged clone), and close out any branch that changes core files with a divergence report. Use before merging upstream, and before the final report of a branch that touches core.'
 ---
 
 # Maintain the fork
@@ -30,7 +30,9 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
 
 ## Syncing upstream
 
-1. `git fetch upstream`, then `git merge upstream/main`: a normal merge commit. Never rebase, reset or force-push.
+1. `git fetch upstream`, then `git merge upstream/durable`: a normal merge commit. Never rebase, reset or force-push.
+   Sync from `durable`, not `main`: on 2026-12-28 upstream's `main` became the Pi Roam code (unrelated history) and the
+   app continues on `durable`. Never merge `upstream/main`, `roam`, `roam-release` or any `v2027.*` tag (those are Roam).
 2. Read every `diverge-*` memory (`memory` lists them) and check each carry against upstream before resolving a
    conflict: a carry upstream now covers is dropped, but only after its proving test passes on upstream's version
    under parallel load (run it several times with workers in parallel). Then decide per conflict:
@@ -53,7 +55,7 @@ A change that reworks or drops an earlier divergence says which `diverge-*` memo
    agent discovery ("addTools needs an earlier definition") and dozens of tests fail at once, so delete the orphan (the reviewer-architecture overlay went this way in the 2026-12-09 sync).
    The reviewer is not an overlay any more: upstream's `agents/reviewer.md` follows `family: review`, and this machine's
    review family sits in `~/.ultimate/model-families.json` (since the 2026-12-14 sync).
-4. Check that each local change survived: `git diff upstream/main --stat` lists only what the fork adds, and each
+4. Check that each local change survived: `git diff upstream/durable --stat` lists only what the fork adds, and each
    `diverge-*` memory's change is in it.
 5. Run `pnpm check` and the tests of the files you resolved by hand, with the `test` tool (`pnpm test <path>`), never
    bash piped through `tail` or `grep`: a pipe hides the exit code and reports a failing run as passed.
